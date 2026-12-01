@@ -212,13 +212,15 @@ Substance as closely as on Windows. The converter gives the same results as
 on Windows on both engines (CPU, and OpenGL on the NVIDIA driver), and the
 same files whether it reaches that card through the desktop, with no desktop,
 or from a virtual desktop without a graphics driver. All of that was done
-running from source. The Linux download itself was tested on Ubuntu 24.04 and
-in an Ubuntu 22.04 environment, on a computer without a graphics card
-(software OpenGL): its window opens, it installs the plugin, and a test
-project converts to the same pictures and data as with the Windows exe, on
-the CPU engine and on OpenGL. Not tested: the download on a real graphics
-driver, AMD and Intel graphics, Flatpak and Snap Steam, and Proton. If you try
-one of those, please open an issue and say how it went.
+running from source. The Linux download was tested on the same computer
+(Ubuntu 24.04, RTX 4090): it uses the card with and without a desktop, gives
+exactly the files the source gives, and the same pictures and data as the
+Windows exe on both engines; its window opens, it installs the plugin, and
+PawPaint imported its conversion with every layer. It also runs in an Ubuntu
+22.04 environment and on a computer with no graphics card (software OpenGL).
+Not tested: AMD and Intel graphics, other distributions, Flatpak and Snap
+Steam, and Proton. If you try one of those, please open an issue and say how
+it went.
 
 ## What converts
 
