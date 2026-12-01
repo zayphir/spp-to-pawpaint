@@ -55,8 +55,14 @@ def routes(platform=None):
 
 def pick_context(create, ways):
     """The first context among `ways` that a graphics card draws; if there is
-    none, the first software one; else None.
-    -> (context or None, [(label, renderer name or None, error or None)])"""
+    none, a software one; else None.
+    -> (context or None, [(label, renderer name or None, error or None)])
+
+    The software one is made a second time at the end, and it is an EGL device
+    whenever one of those is software, not the default: on Linux the default is
+    the desktop's GLX, and a GLX context made after an EGL one ends the whole
+    program with an X error (BadAccess on GLXMakeCurrent, measured with Mesa's
+    llvmpipe), which no try/except catches. A second EGL context is fine."""
     tried, soft = [], None
     for label, kw in ways:
         try:
@@ -72,7 +78,7 @@ def pick_context(create, ways):
         if not is_software(name):
             return ctx, tried
         ctx.release()                                # keep looking for a real card
-        if soft is None:
+        if not soft:                                 # none yet, or only the default ({}): see above
             soft = kw
     if soft is not None:
         try:

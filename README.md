@@ -40,7 +40,8 @@ binary files.
 ## For users
 
 1. **Drag your `.spp` onto `SppToPawPaint.exe`** (or double-click the exe and
-   pick the file). A window shows the progress.
+   pick the file). A window shows the progress. On Linux, run `./SppToPawPaint`
+   from the Linux download instead (see [Linux](#linux)).
    - The first time, it offers to **install the PawPaint plugin**: it finds PawPaint through Steam, and never overwrites your own `autoload.lua`.
    - The result is a folder named `<project> (PawPaint import)` next to the `.spp`. That takes a few minutes at 4K (about 6 minutes for a hand-painted character with three texture sets, on a graphics card).
 2. **Open PawPaint** (restart it once after the first install) and go to
@@ -147,9 +148,25 @@ Run it with `--help` for the full list.
 ### Linux
 
 PawPaint has a native Linux version on Steam, and the plugin works in it the
-same way as on Windows. There is no Linux download of the converter yet. Run
-it with Python 3.10 or newer (on Ubuntu and Debian you may need
-`sudo apt install python3-venv` first):
+same way as on Windows.
+
+**Download.** Get `SppToPawPaint-<version>-linux-x86_64.tar.gz` from the
+Releases page (from 0.7.3 on), unpack it and run the program in it. Python and
+every library are inside, so nothing has to be installed:
+
+```sh
+tar -xzf SppToPawPaint-*-linux-x86_64.tar.gz
+cd SppToPawPaint-*-linux-x86_64
+./SppToPawPaint                           # opens the window
+./SppToPawPaint "/path/to/project.spp"    # or convert a file directly
+```
+
+It is built on Ubuntu 22.04, so it runs on distributions from 2022 or later
+(Ubuntu 22.04, Debian 12, Fedora 36, Linux Mint 21, SteamOS 3 and newer). On
+an older one, run it from source.
+
+**From source.** Run it with Python 3.10 or newer (on Ubuntu and Debian you
+may need `sudo apt install python3-venv` first):
 
 ```sh
 git clone https://github.com/zayphir/spp-to-pawpaint
@@ -194,9 +211,14 @@ every texture set with all its layers; and what PawPaint showed matched
 Substance as closely as on Windows. The converter gives the same results as
 on Windows on both engines (CPU, and OpenGL on the NVIDIA driver), and the
 same files whether it reaches that card through the desktop, with no desktop,
-or from a virtual desktop without a graphics driver. Not tested:
-AMD and Intel graphics, Flatpak and Snap Steam, and Proton. If you try one of
-those, please open an issue and say how it went.
+or from a virtual desktop without a graphics driver. All of that was done
+running from source. The Linux download itself was tested on Ubuntu 24.04 and
+in an Ubuntu 22.04 environment, on a computer without a graphics card
+(software OpenGL): its window opens, it installs the plugin, and a test
+project converts to the same pictures and data as with the Windows exe, on
+the CPU engine and on OpenGL. Not tested: the download on a real graphics
+driver, AMD and Intel graphics, Flatpak and Snap Steam, and Proton. If you try
+one of those, please open an issue and say how it went.
 
 ## What converts
 
@@ -260,14 +282,17 @@ plugin/scripts/
 substance_plugin/
   pawpaint_exporter.py  optional Substance plugin (official API) for exact layers
 build.ps1           builds the exe and the release zip
+build_linux.sh      builds the Linux program and the release tar.gz
 release_readme.txt  the 'READ ME FIRST' text that goes into the zip
+release_readme_linux.txt  the same for the Linux download
 ```
 
 Run from source: `pip install -r converter/requirements.txt`, then
 `python -m spp2pawpaint file.spp` from `converter/`.
 
 Build the exe and release zip: `pip install pyinstaller`, then
-`powershell -ExecutionPolicy Bypass -File build.ps1`.
+`powershell -ExecutionPolicy Bypass -File build.ps1`. On Linux:
+`sh build_linux.sh` (what it needs is at the top of the file).
 
 ### .spp format notes (reverse engineered)
 - **Container:** HDF5. Every entry is a 1-D uint8 dataset with an `m3_x64_128`

@@ -1,6 +1,13 @@
 # Changelog
 
-## 0.7.2 – not released yet
+## 0.7.3 – 2026-11-30
+The first Linux download. On Windows nothing changes but the version number, and the plugin stays 0.7.2.
+
+- **Linux download: `SppToPawPaint-0.7.3-linux-x86_64.tar.gz`.** Unpack it and run `./SppToPawPaint`: the same window and the same options as the Windows exe, with Python and every library inside, so nothing has to be installed. It is built on Ubuntu 22.04 and runs on distributions from 2022 or later. Converting a test project with it gives the same pictures and data as the Windows exe, pixel for pixel. See "Linux" in the README. Running from source works as before.
+- **Linux, computers without a usable graphics card** (virtual machines, WSL, some remote desktops): the converter could end with an X error (`BadAccess ... X_GLXMakeCurrent`) as soon as it looked for OpenGL, from the window and from the terminal alike. It went back to the desktop's OpenGL after asking the graphics devices directly, which the X server answers by ending the program. It now keeps to the graphics devices.
+- `build_linux.sh` builds the Linux download (what `build.ps1` does for Windows).
+
+## 0.7.2 – 2026-11-29
 A small fix in the PawPaint plugin (now 0.7.2; the exe offers to install it). The converter itself is unchanged.
 
 - **Roughness and metallic of layers with a blend mode.** A layer that multiplies (or screens, overlays ...) all of its channels in Substance came into PawPaint with only its colour blended that way; its roughness and metallic were laid over what is below instead. PawPaint keeps those channels on Normal unless the import says otherwise, and the plugin now always says so. Layers whose roughness is Normal in Substance (the usual case) were already right. Import your converted folder again to get it; no need to convert again.
