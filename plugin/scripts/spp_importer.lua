@@ -13,7 +13,7 @@
 --
 -- Unofficial community tool, not made or supported by PawWorks or Adobe.
 
-local IMPORTER_VERSION = "0.7.2"
+local IMPORTER_VERSION = "0.7.4"
 local PENDING_FILE = "scripts/spp_importer_pending.json"
 
 local MESH_SPP, MESH_OWN, MESH_OPEN = 1, 2, 3
@@ -576,17 +576,28 @@ local function runImport(info, folder, fresh, sizing)
     local entries = nonNull(info.materials) or {}
     local byNorm = {}
     for _, e in ipairs(entries) do byNorm[norm(e.name)] = e end
+    -- A texture set renamed in Substance has another name than its material in
+    -- the mesh; the converter says the mesh's own name too (meshMaterial), which
+    -- is the one a model file of your own has.
+    local byMeshName = {}
+    for _, e in ipairs(entries) do
+        local own = nonNull(e.meshMaterial)
+        if own and byMeshName[norm(own)] == nil then byMeshName[norm(own)] = e end
+    end
     local queue, used, unmatched = {}, {}, {}
+    local usedIndex = {}
     local n = pp.mesh.materialCount()
-    for i = 0, n - 1 do
-        local e = byNorm[norm(pp.mesh.materialName(i))]
-        if e and not used[e] then
-            queue[#queue + 1] = { index = i, entry = e }
-            used[e] = true
+    for _, lookup in ipairs({ byNorm, byMeshName }) do       -- by the texture set's name first
+        for i = 0, n - 1 do
+            local e = lookup[norm(pp.mesh.materialName(i))]
+            if e and not used[e] and not usedIndex[i] then
+                queue[#queue + 1] = { index = i, entry = e }
+                used[e] = true
+                usedIndex[i] = true
+            end
         end
     end
-    local usedIndex = {}
-    for _, q in ipairs(queue) do usedIndex[q.index] = true end
+    table.sort(queue, function(a, b) return a.index < b.index end)
     local freeMaterials = 0
     for i = 0, n - 1 do
         if not usedIndex[i] then freeMaterials = freeMaterials + 1 end

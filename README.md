@@ -151,7 +151,7 @@ PawPaint has a native Linux version on Steam, and the plugin works in it the
 same way as on Windows.
 
 **Download.** Get `SppToPawPaint-<version>-linux-x86_64.tar.gz` from the
-Releases page (from 0.7.3 on), unpack it and run the program in it. Python and
+Releases page (from 0.7.4 on), unpack it and run the program in it. Python and
 every library are inside, so nothing has to be installed:
 
 ```sh

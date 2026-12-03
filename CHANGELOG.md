@@ -1,9 +1,16 @@
 # Changelog
 
-## 0.7.3 – 2026-11-30
-The first Linux download. On Windows nothing changes but the version number, and the plugin stays 0.7.2.
+## 0.7.4 – 2026-12-02
+Fixes materials that came into PawPaint with no layers at all because their texture set had been renamed in Substance. Convert the project again with this version, and let the converter update the plugin (now 0.7.4). This is also the first release with a Linux download (see 0.7.3 below, which was not released on its own).
 
-- **Linux download: `SppToPawPaint-0.7.3-linux-x86_64.tar.gz`.** Unpack it and run `./SppToPawPaint`: the same window and the same options as the Windows exe, with Python and every library inside, so nothing has to be installed. It is built on Ubuntu 22.04 and runs on distributions from 2022 or later. Converting a test project with it gives the same pictures and data as the Windows exe, pixel for pixel. See "Linux" in the README. Running from source works as before.
+- **A texture set renamed in Substance was treated as not belonging to the model.** The converter matched texture sets to the model's materials by name. When a texture set is renamed in Substance, the model inside the `.spp` keeps the material's first name, so the two no longer matched: the report said "this texture set isn't used by any part of the model", its masks came out empty, and it was skipped at import. A whole body could go missing this way. Texture sets are now matched by the id Substance itself uses, and by name only where there is none.
+- The model's material gets the texture set's name, as Substance shows it. If you import onto **your own model file**, which still has the material's first name, the plugin matches that too.
+- `log.txt` now lists the model's materials and says when a texture set was matched to a material with another name, or when a material has no texture set.
+
+## 0.7.3 – 2026-11-30 (not released on its own; part of 0.7.4)
+The first Linux download.
+
+- **Linux download: `SppToPawPaint-<version>-linux-x86_64.tar.gz`.** Unpack it and run `./SppToPawPaint`: the same window and the same options as the Windows exe, with Python and every library inside, so nothing has to be installed. It is built on Ubuntu 22.04 and runs on distributions from 2022 or later. Converting a test project with it gives the same pictures and data as the Windows exe, pixel for pixel. See "Linux" in the README. Running from source works as before.
 - **Linux, computers without a usable graphics card** (virtual machines, WSL, some remote desktops): the converter could end with an X error (`BadAccess ... X_GLXMakeCurrent`) as soon as it looked for OpenGL, from the window and from the terminal alike. It went back to the desktop's OpenGL after asking the graphics devices directly, which the X server answers by ending the program. It now keeps to the graphics devices.
 - `build_linux.sh` builds the Linux download (what `build.ps1` does for Windows).
 

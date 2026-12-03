@@ -186,6 +186,18 @@ def _convert(spp_path, out_dir, resolution, layers, flat, baked, check, mesh_uni
     geo = Geometry(scene)
     mats = [m for m in proj.materials if m]
     log("  %d texture sets, %d mesh parts, %d triangles" % (len(mats), len(scene.parts), len(geo.T)))
+    # which texture set goes with which material of the model: for reports, in log.txt
+    detail = getattr(log, "detail", log)
+    mesh_names = list(getattr(scene, "mesh_material_names", None) or scene.material_names)
+    detail("  the model's materials: %s" % (", ".join("'%s'" % n for n in mesh_names) or "none"))
+    for _, old, new in getattr(scene, "renamed", None) or []:
+        log("  texture set '%s' is the model's material '%s' (renamed in Substance); "
+            "the material gets the texture set's name" % (new, old))
+    set_names = set(m.get("sceneMaterialName") or "Material" for m in mats)
+    bare = [n for n in scene.material_names if n not in set_names]
+    if bare:
+        detail("  no texture set for the model's material%s %s" % ("s" if len(bare) > 1 else "",
+                                                                  ", ".join("'%s'" % n for n in bare)))
     if any(m.get("useUVTiles") for m in mats):
         warnings.append("This is a UDIM project; only UV tile 1001 is converted for now.")
 
@@ -380,6 +392,10 @@ def _convert_sets(proj, geo, scene, mats, sizes, out_dir, entries, warnings, lay
         entry = {"name": name, "bundle": "materials/%s" % folder, "layers": 0, "match": None,
                  "nativeResolution": 2 ** int((m.get("resolutionLog2") or [11])[0]),
                  "resolution": res, "inMesh": scene_index is not None}
+        own = (getattr(scene, "mesh_material_names", None) or [])[scene_index:scene_index + 1] if scene_index is not None else []
+        if own and own[0] and own[0] != name:
+            # the material's name in the mesh itself, for importing onto the user's own model file
+            entry["meshMaterial"] = own[0]
         try:
             mc = MaterialConverter(proj, geo, m, scene_index, res, os.path.join(out_dir, "materials", folder), log, pool,
                                    engine=engine, lossless=lossless)

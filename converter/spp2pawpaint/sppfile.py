@@ -222,7 +222,12 @@ class SppProject:
     @property
     def scene(self):
         if self._scene is None:
-            self._scene = assbin.parse(self._bytes("paint/scene.assbin"))
+            sc = assbin.parse(self._bytes("paint/scene.assbin"))
+            # a texture set renamed in Substance: the model's material takes its name
+            # (worker processes load no document and only use material indices)
+            sc.renamed = assbin.adopt_texture_set_names(
+                sc, [(m.get("sceneMaterialUID"), m.get("sceneMaterialName")) for m in self.materials])
+            self._scene = sc
         return self._scene
 
     @property
