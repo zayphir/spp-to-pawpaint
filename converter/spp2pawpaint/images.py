@@ -8,6 +8,7 @@ compression "jp2"), padded to 4 bytes. Tiles are 512x512 for 4K maps.
 """
 
 import io
+import re
 import struct
 
 import numpy as np
@@ -73,6 +74,16 @@ def _decode_tile(data):
     return a
 
 
+def _pixel_format(fmt):
+    """(values per texel, numpy type) of a pixel format name: BGRA8, LUM16, RGBA16F, LUMA8, RG8 ..."""
+    m = re.match(r"^([A-Z]+)(\d+)?(F?)$", fmt)
+    letters, bits, flt = (m.group(1), int(m.group(2) or 8), m.group(3)) if m else ("RGBA", 8, "")
+    comps = {"LUM": 1, "L": 1, "R": 1, "A": 1, "LUMA": 2, "LA": 2, "RG": 2, "RGB": 3, "BGR": 3}.get(letters, 4)
+    if flt:
+        return comps, np.dtype(np.float32 if bits == 32 else np.float16)
+    return comps, np.dtype({16: np.uint16, 32: np.uint32}.get(bits, np.uint8))
+
+
 def decode_resource_image(blob):
     """Return an image array (H, W, C), row 0 = top of the texture (v = 1).
 
@@ -86,19 +97,32 @@ def decode_resource_image(blob):
     w, ht = int(h.get("width", 0) or 0), int(h.get("height", 0) or 0)
     tiles = int(h.get("tilesCount", 0) or 0)
 
-    if str(h.get("compression", "")).lower() == "lz4" and w and ht:
-        # Raw pixels in one LZ4 block (seen for LUM8 curvature/thickness maps).
-        import lz4.block
-        fmt = str(h.get("format", "")).upper()
-        comps = 1 if fmt.startswith("LUM") or fmt in ("L8", "L16", "R8", "R16") else (3 if fmt.startswith("RGB") and not fmt.startswith("RGBA") else 4)
-        depth = 2 if fmt.endswith("16") else (4 if fmt.endswith("32F") else 1)
-        size = int(h.get("dataSizeRaw") or w * ht * comps * depth)
-        raw = lz4.block.decompress(payload, uncompressed_size=size)
-        dt = {1: np.uint8, 2: np.uint16, 4: np.float32}[depth]
-        a = np.frombuffer(raw, dt, w * ht * comps).reshape(ht, w, comps)
+    packed = str(h.get("compression", "")).lower()
+    if packed in ("lz4", "raw", "none") and w and ht and not tiles:
+        # Plain pixels, in one LZ4 block or, where that doesn't make them
+        # smaller, as they are ('raw'). The header says how long the block is:
+        # an ICC profile (pictures saved by Photoshop have one) follows it, and
+        # taken for part of the block it made the whole picture unreadable.
+        comps, dt = _pixel_format(str(h.get("format", "")).upper())
+        size = w * ht * comps * dt.itemsize
+        if packed == "lz4":
+            import lz4.block
+            n = int(h.get("dataSizeLZ4") or 0)
+            raw = lz4.block.decompress(payload[:n] if 0 < n <= len(payload) else payload,
+                                       uncompressed_size=max(int(h.get("dataSizeRaw") or 0), size))
+        else:
+            raw = payload
+        pitch = int(h.get("pitch") or 0)
+        if pitch > w * comps * dt.itemsize and len(raw) >= pitch * ht:      # padded rows
+            a = np.frombuffer(raw, np.uint8, pitch * ht).reshape(ht, pitch)[:, :w * comps * dt.itemsize]
+            a = np.frombuffer(a.tobytes(), dt).reshape(ht, w, comps)
+        else:
+            a = np.frombuffer(raw, dt, w * ht * comps).reshape(ht, w, comps)
         if dt == np.uint16:
             a = a.astype(np.float32) / 65535.0
-        if fmt.startswith("BGR") and comps >= 3:
+        elif dt != np.uint8:
+            a = np.nan_to_num(a.astype(np.float32), nan=0.0, posinf=1e6, neginf=-1e6)
+        if str(h.get("format", "")).upper().startswith("BGR"):
             # images the user imported into Substance (decals, whiskers ...)
             # are stored in Windows byte order
             a = a[..., [2, 1, 0] + list(range(3, comps))]

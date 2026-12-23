@@ -29,6 +29,8 @@ def run_gui(initial=None):
     from . import cli
 
     _hide_console()
+    from .gpu import survive_x_errors
+    survive_x_errors()
     root = tk.Tk()
     root.title("SppToPawPaint %s" % __version__)
     root.minsize(700, 560)

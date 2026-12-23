@@ -14,9 +14,9 @@ Substance shows.
 > an exact copy of Substance's result. The editable layers underneath are
 > rebuilt, and **not every layer comes out 100% perfect**:
 > - hand-painted masks can differ slightly at their edges;
-> - Substance-only effects (fur filters, generators, smart masks, anchor
->   points, some blend modes) can't be rebuilt as separate layers. Their look
->   is kept in the result and 'Detail fix' layers;
+> - some Substance-only effects (fur filters, noise and grunge textures,
+>   smudge strokes, some blend modes) can't be rebuilt as separate layers.
+>   Their look is kept in the result and 'Detail fix' layers;
 > - it has been tested on a handful of projects, so yours may use something
 >   it hasn't seen yet. `report.txt` in the converted folder lists what
 >   couldn't be converted exactly.
@@ -65,9 +65,10 @@ old export or conversion keeps the old version's result.
   the rest stays as it was.
 - **Detail fix (from Substance)**: a small paint layer under the result layer
   with the few texels no layer can explain (usually well under 1%).
-- **Black base (as in Substance)**: only where a texture set has areas no
-  layer fully covers. Substance shows those over black; this makes PawPaint
-  do the same.
+- **Black base (as in Substance)** or **Substance defaults (nothing
+  painted)**: only where a texture set has areas or channels no layer fully
+  covers. It holds what Substance shows there (black for colour and glow,
+  roughness 0.3 ...).
 - **Baked Normal (from Substance)**: the baked normal map, at the bottom. The
   other baked maps (ID, curvature, position, thickness, world-space normals)
   are in `materials/<set>/baked/`, ready to drop onto PawPaint fills or masks.
@@ -85,8 +86,14 @@ texture sets that were done, and the plugin tells you how many are missing.
 - *My own model file*. Your FBX, OBJ or GLB, which keeps shape keys (Substance doesn't store them). With PawPaint 1.28 there is a *Browse* button for it, and one for the converted folder.
 - *The project open now*. Open your model in PawPaint first; the layers are added on top.
 
-Texture sets are matched to materials by name, ignoring case, spaces, `_`,
-`-` and `.001`. Anything left over can be matched by hand in the panel.
+An edited version of the model works too (other shape, added or removed parts):
+the layers follow the UVs, so everything that kept its UVs looks right. Parts
+that are new have no texture, and parts whose UVs you changed need repainting.
+
+Texture sets are matched to materials by name: the exact name first, then
+ignoring case, spaces and punctuation, then ignoring endings like `.001` where
+that leaves no doubt. Names in any language work. Anything left over can be
+matched by hand in the panel.
 
 **Video memory and size.** PawPaint keeps every layer on the graphics card,
 and (from 1.27) refuses a texture set that needs more video memory than is
@@ -119,6 +126,12 @@ sizes out for you:
 
 Closing other programs that use the graphics card (Substance, games,
 browsers) frees video memory.
+
+**Everything looks shiny?** Then the project has Substance's default roughness
+(0.3) and nobody changed it, which is common for avatars made for toon shaders.
+Tick *Matte look (no shine)* in the plugin before importing: it adds one layer on
+top with roughness 1 and no metal, and hiding that layer brings the original
+values back.
 
 **Height.** Untick *Height (bumps)* in the plugin to import a project without
 any height: no layer then changes the height channel.
@@ -229,18 +242,47 @@ it went.
 | Texture sets | Materials | Matched by name, or by hand. Projects saved by Substance 9.1 up to the current 12.2 ('2026') are read, older ones too |
 | Folders, nesting, visibility, opacity, blend modes | Same | Unsupported blend modes fall back to Normal, with a note |
 | Fill layers with colour / value channels | Fill layers with the same values | Base colour and emission converted from linear to sRGB |
-| Image fills (bitmaps) | Fill layers with that image | UV tiling, offset and rotation applied; transparency is respected. In masks, planar and (undeformed) warp projections are rebuilt; other projections are applied in UV space, with a note |
-| Gradient fills in masks (Substance's starter linear gradient) | Mask image | Position, contrast, tiling, rotation and invert, measured against Substance |
+| Image fills (bitmaps) | Fill layers with that image | UV tiling, offset and rotation applied; transparency is respected. Planar, warp (undeformed), tri-planar, spherical and cylindrical projections are rebuilt, in layers and in masks, with their culling, cropping and symmetry |
+| Gradient fills (Substance's starter linear gradient) | Mask or fill image | Position, contrast, tiling, rotation and invert, measured against Substance |
 | Polygon-fill masks (triangle, polygon, mesh, UV chunk; click or rectangle; 3D or UV view; symmetry) | Mask image | Replayed against the mesh, so exact |
 | Geometry masks (per mesh part) | Folded into the mask image | Exact |
 | Brush, path and eraser strokes (3D view or 2D UV view) | Mask / paint image | Substance's brush engine as measured: size spaces, spacing, hardness falloff, flow, pen pressure, symmetry and culling (round brush; other brush shapes are approximated as round) |
-| Blur and Levels filters | Reproduced | Blur strength measured against Substance |
-| Generators (edge wear, dirt, curvature, AO, thickness, position, light) | Approximated from the baked maps | Rough match only; noted in the report |
-| Bevel, noise/grunge textures, other procedurals | Skipped, with a note | The Substance Result layer still shows them. Substance owners can use the exporter for exact layers |
+| Blur, Levels, HSL, Contrast/Luminosity, Gradient, Invert and Bevel filters | Reproduced | Measured against Substance. A plain fill with a colour filter stays a fill layer, with the filtered colour |
+| Adjustment layers (a layer or folder set to Passthrough with a filter, e.g. "HSL to change the color") | A layer with the recoloured picture, and its mask | PawPaint has no adjustment layers, so changes you make below it don't show through it |
+| Colour selection and compare mask effects, anchor points | Reproduced in the mask or layer that uses them | An anchor point that feeds a generator or filter is not |
+| Instanced layers | A normal layer with the same content and mask | Changing one no longer changes the other |
+| Generators (AO, position, world-space normals, curvature, mask editor, mask builder, edge wear, dirt, light) | Rebuilt from the baked maps | AO, position and normals match exactly; wear and dirt are smoother because Substance's grunge texture isn't in the file. Noted in the report |
+| Noise and grunge textures, other procedurals | Skipped, with a note | The Substance Result layer still shows them. Substance owners can use the exporter for exact layers |
 | Baked mesh maps | Exported; baked normal imported as a layer | |
-| Custom channels (opacity, specular…) | Custom PawPaint channels | Glossiness also converted to roughness |
+| AO, opacity, specular, scattering … and **user channels** | Custom PawPaint channels | User channels keep the name you gave them and their exact values, for shader masks. Glossiness is also converted to roughness. PawPaint has room for 16 channels in all |
 | No saved texture cache | Approximate Substance Result built from the layers | Noted |
-| UDIM projects | Tile 1001 only | Noted |
+| UDIM projects (UV tiles) | Every tile. Painted layers get one image per tile; a fill layer keeps its value, with one mask per tile where the tiles differ | Needs PawPaint 1.29 or newer. See "UV tiles (UDIM)" below |
+
+**UV tiles (UDIM).** A texture set that uses several UV tiles is converted
+tile by tile and comes into PawPaint as one layer stack, like in Substance:
+- A painted layer, the Detail fix and the Substance Result get one image per
+  tile. A fill layer stays a fill layer with its one colour or value. PawPaint
+  repeats a mask image on every tile, so where a layer's mask differs between
+  tiles it gets one mask per tile, each pinned to its tile by the plugin
+  (named "Mask 1002 ..."). A layer that Substance limits to some tiles gets a
+  mask for those tiles only.
+- A fill whose colour or texture the converter has to take from Substance's
+  result separately on each tile becomes a painted layer (one image per tile),
+  with a note. So does a layer that would need more than PawPaint's 16 masks.
+- **PawPaint 1.29 or newer is needed.** An older PawPaint gets UV tile 1001
+  only, and the plugin says so.
+- Video memory goes with the number of tiles: every tile of a painted layer
+  counts like a layer of its own. The converter and the plugin count this in
+  when they pick a size.
+- A tile with its own size in Substance is converted at its texture set's size.
+- Baked mesh maps are read tile by tile (`baked/normal.1002.png` ...). The
+  Baked Normal layer is one image per tile where the tiles differ.
+- A fill or mask picture that doesn't repeat, or is scaled or rotated, lies
+  across the tiles the way Substance places it.
+- Not yet for a texture set with UV tiles: the layers of the optional
+  Substance exporter (the layers are rebuilt from the project instead).
+- This is new and was tested on small test projects. If a UDIM project of
+  yours comes out wrong, please open an issue with its `log.txt`.
 
 **How close is it?** On three hand-painted character projects, measured in
 PawPaint itself (its own exported render against Substance's textures), the
@@ -248,7 +290,7 @@ editable layers alone match on 99–100% of texels, and 99.97–100% with the
 Detail fix layer. Each layer was also checked on its own against Substance's
 per-layer output, so that hiding a layer shows what Substance would show.
 Projects that lean on Substance-only procedural effects
-(fur filters, generators, anchor points) keep the right picture, but those
+(fur filters, noise and grunge textures) keep the right picture, but those
 effects end up baked into layers or in the Detail fix, not as separate
 editable layers.
 
@@ -267,7 +309,7 @@ converter/
     brushmodel.py Substance's brush stamp model (falloff, flow, spacing), as measured
     strokes2d.py  brush strokes on the CPU
     gpu.py        brush strokes on the graphics card (OpenGL 4.3, moderngl)
-    procedural.py blur, gradients, projections, UV image sampling, approximate generators
+    procedural.py filters, gradients, projections, UV image sampling, generators from the baked maps
     layers.py     one texture set -> PawPaint layer bundle (manifest.json + PNGs)
     refine.py     fits the rebuilt masks to Substance's final textures; detail fix
     parallel.py   worker processes for heavy masks

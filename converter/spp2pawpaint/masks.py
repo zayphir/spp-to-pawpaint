@@ -18,6 +18,7 @@ from PIL import Image, ImageFilter
 from . import brushmodel as BM
 from . import procedural as P
 from . import strokes2d as S2
+from .strokes2d import duplicate_matrices as _duplicate_matrices
 from .strokes2d import stroke_pressure as _stroke_pressure
 
 try:  # multi-threaded per-pixel maths (identical results, several times faster)
@@ -58,28 +59,47 @@ def brush_culls(brush):
 # in front of the chest and belly, and with them blocking, White's clicks and
 # strokes never reached the body (White off on 5.07% of texels, 2.46% without).
 OWN_SET_ONLY = True
-# Depth culling of projected fills (hide what the projector can't see) was
-# modelled with a z-buffer, inferred from a test project when its projection frame was
-# still wrong. Against Substance's per-layer export, a test project's Shading gradient is
-# off on 1.82% of texels with that model and 0.17% without it (the inner
-# thighs get the gradient although the belly is in front of them), so it is
-# off. The depth slab (|local z| <= depth) is what keeps the back clean.
-PROJECTOR_DEPTH_CULL = False
-PROJECTOR_OWN_SET_ONLY = False   # (only with PROJECTOR_DEPTH_CULL) only the own texture set occludes
 UV_BRUSH_RADIUS_PER_SIZE = 0.5   # stamp sphere radius = brushSize / 2 (scene units; / local UV density in Texture space)
 BLEND_MULTIPLY = 4      # ids as stored in .spp files (see layers.BLEND_NAMES)
 BLEND_DISABLE = 0
-# Other blend modes used in mask stacks (ids = Substance's BlendingMode order)
+def _burn(d, s):
+    return np.clip(1.0 - (1.0 - d) / np.maximum(s, 1e-6), 0.0, 1.0)
+
+
+def _dodge(d, s):
+    return np.clip(d / np.maximum(1.0 - s, 1e-6), 0.0, 1.0)
+
+
+def _soft_light(d, s):
+    return np.where(s <= 0.5, 2 * d * s + d * d * (1 - 2 * s), 2 * d * (1 - s) + np.sqrt(np.maximum(d, 0)) * (2 * s - 1))
+
+
+# Substance's blend modes on its own (linear) values: id -> blend(below, above).
+# All measured on every pair of values 0..1 (tools/substance_feature_test.py:
+# differences under one 8-bit step). Normal, Replace and Passthrough aren't
+# here; Tint, Saturation, Color and Value mix the three channels.
 MASK_BLENDS = {
     3: np.minimum,                                              # Darken
+    4: lambda d, s: d * s,                                      # Multiply
+    5: _burn,                                                   # Color Burn
+    6: lambda d, s: np.maximum(d + s - 1.0, 0.0),               # Linear Burn
     7: np.maximum,                                              # Lighten
     8: lambda d, s: 1.0 - (1.0 - d) * (1.0 - s),                # Screen
+    9: _dodge,                                                  # Color Dodge
     10: lambda d, s: np.minimum(d + s, 1.0),                    # Linear Dodge (Add)
+    11: lambda d, s: np.where(d < 0.5, 2 * d * s, 1 - 2 * (1 - d) * (1 - s)),   # Overlay
+    12: _soft_light,                                            # Soft Light
+    13: lambda d, s: np.where(s < 0.5, 2 * d * s, 1 - 2 * (1 - d) * (1 - s)),   # Hard Light
+    14: lambda d, s: np.where(s < 0.5, _burn(d, 2 * s), _dodge(d, 2 * s - 1)),  # Vivid Light
+    15: lambda d, s: np.clip(d + 2 * s - 1, 0.0, 1.0),          # Linear Light
+    16: lambda d, s: np.where(s < 0.5, np.minimum(d, 2 * s), np.maximum(d, 2 * s - 1)),         # Pin Light
     17: lambda d, s: np.abs(d - s),                             # Difference
+    18: lambda d, s: d + s - 2 * d * s,                         # Exclusion
+    23: lambda d, s: np.clip(d / np.maximum(s, 1e-6), 0.0, 1.0),    # Divide
+    24: lambda d, s: np.clip(s / np.maximum(d, 1e-6), 0.0, 1.0),    # Inverse Divide
     29: lambda d, s: np.maximum(d - s, 0.0),                    # Subtract
     30: lambda d, s: np.maximum(s - d, 0.0),                    # Inverse Subtract
-    6: lambda d, s: np.maximum(d + s - 1.0, 0.0),               # Linear Burn
-    11: lambda d, s: np.where(d < 0.5, 2 * d * s, 1 - 2 * (1 - d) * (1 - s)),   # Overlay
+    31: lambda d, s: np.clip(d + 2 * s - 1, 0.0, 1.0),          # Signed Addition
 }
 
 # Substance polygon-fill granularity -> Geometry.select code
@@ -110,8 +130,14 @@ def _unproject_ray(inv_pv, x, y):
     return a, d / n
 
 
-def _bezier_points(keys, step):
-    """Sample a Substance path: anchors are type 0/1, handles 3 (out) and 2 (in)."""
+def _bezier_points(keys, step, closed=False):
+    """Sample a Substance path: anchors are type 0/1, handles 3 (out) and 2 (in).
+    A `closed` path runs on from its last anchor to its first."""
+    keys = list(keys)
+    if closed and len(keys) > 2:
+        first = next((i for i, k in enumerate(keys) if k.get("type") in (0, 1)), None)
+        if first is not None:
+            keys = keys[first:] + keys[:first] + [keys[first]]
     pts = [(np.asarray(k["position"], np.float64), k["type"], k.get("pressure", 1.0),
             np.asarray(k.get("normal") or [0, 0, 0], np.float64)) for k in keys]
     anchors = [i for i, p in enumerate(pts) if p[1] in (0, 1)]
@@ -217,7 +243,7 @@ class Buffer:
         if mode == BLEND_DISABLE:
             return
         sv, sa, dv, da, op = self.v, self.a, dst.v, dst.a, np.float32(opacity)
-        other = MASK_BLENDS.get(mode)
+        other = MASK_BLENDS.get(mode) if mode != BLEND_MULTIPLY else None
         if other is not None:   # Lighten, Darken, Screen, Add, Subtract, ... (ids measured in Substance)
             k = sa * op
             dv += (other(dv, sv) - dv) * k
@@ -239,14 +265,32 @@ class Buffer:
 
 
 class MaskBuilder:
-    def __init__(self, geo, material_index, res, warn):
-        self.geo = geo
+    def __init__(self, geo, material_index, res, warn, tile=None):
+        """`tile` (u, v): build the masks of that UV tile of a texture set
+        with UV tiles (UDIM). The picture is then the tile's own texture:
+        `self.geo` is the mesh with its UVs moved so the tile is the 0..1
+        square and `self.tris` are the triangles that reach into it, while
+        picks, rays and symmetry still see the whole texture set
+        (`self.set_tris`, `self._in_mat`)."""
         self.mat = material_index
         self.res = res
         self.warn = warn
-        self.tris = np.nonzero(geo.material == material_index)[0]
+        self.tile = None if tile is None else (int(tile[0]), int(tile[1]))
+        self.set_tris = np.nonzero(geo.material == material_index)[0]
+        if self.tile is None:
+            self.geo = geo
+            self.tris = self.set_tris
+        else:
+            from .geometry import TileGeometry, tris_touching_tile
+            self.geo = TileGeometry(geo, *self.tile)
+            self.tris = tris_touching_tile(geo, self.set_tris, *self.tile)
         self._in_mat = np.zeros(len(geo.T), bool)
-        self._in_mat[self.tris] = True
+        self._in_mat[self.set_tris] = True
+        if self.tile is None:
+            self._in_tile = self._in_mat
+        else:
+            self._in_tile = np.zeros(len(geo.T), bool)
+            self._in_tile[self.tris] = True
         self._sel_cache = {}
         self._posmap = None
         self._frame = None       # Substance's normalised scene frame (centre, half extent)
@@ -258,11 +302,60 @@ class MaskBuilder:
         # and url -> image array (embedded resources).
         self.baked_map = lambda usage: None
         self.resource_image = None
+        # Set by the converter, for masks that look at something else than
+        # themselves (None in worker processes, which never get such masks):
+        #   find_anchor(uid) -> (layer, "mask" | "content", its actions up to the anchor) or None
+        #   content_of(uid, channel flag) -> (image in Substance's values, coverage) or None
+        #   layer_channel("below" | "this", channel flag) -> image in Substance's values or None
+        #   channel_flag(id as stored in the document) -> channel flag
+        self.find_anchor = self.content_of = self.layer_channel = None
+        self.channel_flag = lambda i: i
+        self._anchors_open = set()
         self._screen = None  # ScreenStrokePainter / GPUStrokePainter, created on first 2D stroke
         self.engine = "cpu"   # "cpu" or "gpu" (set by the converter)
         self.lossless = False # CPU: full resolution everywhere
 
+    def _tiles_enabled(self, layer):
+        """A layer limited to some UV tiles (its geometry mask, 'UV tiles'):
+        (default, set of listed (u, v)), or None when every tile is on. A tile
+        is on when it is listed and the default is off, or not listed and the
+        default is on (measured for the first; the second by the way the
+        mesh list works). Only looked at for a texture set with UV tiles."""
+        if self.tile is None or not layer.get("enabledGeometryMask", True):
+            return None
+        if int(layer.get("geometryMaskType", 0) or 0) != 0:
+            return None
+        default_on = layer.get("enabledUVTileDefault", True)
+        listed = set()
+        for e in layer.get("enabledUVTileList") or []:
+            v = e.get("value") if isinstance(e, dict) else e
+            try:
+                listed.add((int(v[0]), int(v[1])))
+            except (TypeError, ValueError, IndexError):
+                pass
+        if default_on and not listed:
+            return None
+        return bool(default_on), listed
+
+    def _tile_on(self, layer):
+        """Is this builder's tile one the layer is on? (True without UV tiles.)"""
+        te = self._tiles_enabled(layer)
+        if te is None:
+            return True
+        default_on, listed = te
+        return (self.tile not in listed) if default_on else (self.tile in listed)
+
     def _parts_enabled(self, layer):
+        te = self._tiles_enabled(layer)
+        if te is not None:
+            # like mesh parts: picks and strokes pass through the tiles a layer is off on
+            from .geometry import tri_tiles
+            default_on, listed = te
+            tt = tri_tiles(self.geo)
+            hit = np.zeros(len(tt), bool)
+            for u, v in listed:
+                hit |= (tt[:, 0] == u) & (tt[:, 1] == v)
+            return ~hit if default_on else hit
         if not layer.get("enabledGeometryMask", True) or int(layer.get("geometryMaskType", 0)) != 1:
             return None
         listed = {e.get("value") for e in layer.get("enabledMeshList") or []}
@@ -301,7 +394,7 @@ class MaskBuilder:
         """Coverage of a set of triangles, as the part of the texture they touch
         (the same texels as a full image; a selection used to be a whole
         res x res float image, to build, to keep and to blend)."""
-        tris = tris[self._in_mat[tris]]
+        tris = tris[self._in_tile[tris]]
         if len(tris) == 0:
             return None
         img = self.geo.rasterize(tris, self.res)
@@ -335,10 +428,7 @@ class MaskBuilder:
         return self.geo.raycast(o, d, self.allowed)
 
     def _hit_matrices(self, hit):
-        mats = [None]
-        if hit.get("duplicateCount", 0) >= 1:
-            mats.append(_mat(hit["duplicateMatrix"]))
-        return mats
+        return _duplicate_matrices(hit)
 
     # -- polygon fill --------------------------------------------------------
     def _apply_decal(self, action, buf):
@@ -356,8 +446,9 @@ class MaskBuilder:
                 else:
                     self.warn("unsupported polygon fill hit %s" % cls)
                     continue
-                if hit.get("duplicateCount", 0) >= 1 and len(picks):
-                    picks = np.concatenate([picks, self.geo.mirror_tris(picks, _mat(hit["duplicateMatrix"]), self.tris)])
+                if len(picks):
+                    picks = np.concatenate([picks] + [self.geo.mirror_tris(picks, dm, self.set_tris)
+                                                      for dm in _duplicate_matrices(hit)[1:]])
             else:
                 inv_pv = _mat(hit["projViewInvMatrix"])
                 if cls == "DataDecalHitPunctual":
@@ -396,8 +487,14 @@ class MaskBuilder:
         _, first = np.unique(key[picks], return_index=True)
         return picks[first]
 
+    def _set_uv(self):
+        """UVs of the whole texture set's triangles, in the mesh's own UV space
+        (UV-view picks are stored there, also on other tiles)."""
+        g = getattr(self.geo, "base", self.geo)
+        return g.UV[g.T[self.set_tris]]
+
     def _uv_point_pick(self, x, y):
-        uv = self.geo.UV[self.geo.T[self.tris]]
+        uv = self._set_uv()
         a, b, c = uv[:, 0], uv[:, 1], uv[:, 2]
         p = np.array([x, y])
         v0, v1, v2 = b - a, c - a, p - a
@@ -412,7 +509,7 @@ class MaskBuilder:
         w1 = (d11 * d20 - d01 * d21) / den
         w2 = (d00 * d21 - d01 * d20) / den
         inside = ok & (w1 >= 0) & (w2 >= 0) & (w1 + w2 <= 1)
-        return self.tris[inside][:1]
+        return self.set_tris[inside][:1]
 
     def _uv_rect_picks(self, p0, p1):
         """Triangles overlapping a rectangle drawn in the UV view."""
@@ -421,7 +518,7 @@ class MaskBuilder:
         lo_y, hi_y = sorted((y0, y1))
         c = self.__dict__.get("_uv_boxes")
         if c is None:   # the triangles' UVs and their bounding boxes, once per texture set
-            uv_all = self.geo.UV[self.geo.T[self.tris]]
+            uv_all = self._set_uv()
             c = self._uv_boxes = (uv_all, uv_all[..., 0].min(1), uv_all[..., 0].max(1),
                                   uv_all[..., 1].min(1), uv_all[..., 1].max(1))
         uv_all, u_min, u_max, v_min, v_max = c
@@ -429,7 +526,7 @@ class MaskBuilder:
         # test below is the same per triangle as it was over all of them
         cand = np.nonzero((u_max >= lo_x) & (u_min <= hi_x) & (v_max >= lo_y) & (v_min <= hi_y))[0]
         if len(cand) == 0:
-            return self.tris[cand]
+            return self.set_tris[cand]
         uv = uv_all[cand]
         ok = np.ones(len(cand), bool)
         corners = np.array([[lo_x, lo_y], [hi_x, lo_y], [hi_x, hi_y], [lo_x, hi_y]])
@@ -440,7 +537,7 @@ class MaskBuilder:
             pc = ((corners[None] - uv[:, a][:, None]) * n[:, None]).sum(-1)
             separated = np.where(side[:, None] >= 0, pc < 0, pc > 0).all(1)
             ok &= ~separated
-        return self.tris[cand[ok]]
+        return self.set_tris[cand[ok]]
 
     def _rect_picks(self, hit, inv_pv):
         (x0, y0), (x1, y1) = hit["position0"], hit["position1"]
@@ -455,13 +552,13 @@ class MaskBuilder:
             pv = pv0
             if dm is not None:
                 pv = pv @ np.linalg.inv(dm)
-            C = np.c_[self.geo.centroid[self.tris], np.ones(len(self.tris))] @ pv.T
+            C = np.c_[self.geo.centroid[self.set_tris], np.ones(len(self.set_tris))] @ pv.T
             w = C[:, 3]
             ok = w > 1e-9
             sx = (C[:, 0] / np.where(ok, w, 1) + 1) / 2
             sy = (C[:, 1] / np.where(ok, w, 1) + 1) / 2
             inside = ok & (sx >= lo_x) & (sx <= hi_x) & (sy >= lo_y) & (sy <= hi_y)
-            cand = self.tris[inside]
+            cand = self.set_tris[inside]
             # keep only triangles that are actually visible from the camera
             vis = []
             budget = 400
@@ -520,7 +617,7 @@ class MaskBuilder:
         tris = self.tris
         if self.allowed is not None:
             tris = tris[self.allowed[tris]]
-        r_px = float(np.median(R)) * BM.uv_density(g, self.tris) * self.res
+        r_px = float(np.median(R)) * self._uv_density() * self.res
         tab = BM.table(flow, BM.edge_hardness(hardness, r_px))
         V = g.V[g.T[tris]]                          # (n, 3, 3)
         FN = g.normal[tris]
@@ -620,14 +717,15 @@ class MaskBuilder:
             h.update(repr((s.get("duplicateCount"), s.get("duplicateMatrix"))).encode())
         for s in action.get("strokes3D") or []:
             h.update(np.asarray([p["position"] for p in s.get("points") or []], np.float32).tobytes())
-            h.update(repr((s.get("duplicateCount"), [p.get("type") for p in s.get("points") or []])).encode())
+            h.update(repr((s.get("duplicateCount"), [p.get("type") for p in s.get("points") or []],
+                           bool(s.get("isClosed")), s.get("duplicateMatrix"))).encode())
         al = self.allowed
         h.update(b"all" if al is None else np.packbits(al).tobytes())
         return h.hexdigest()
 
     def _uv_density(self):
         if self.__dict__.get("_density") is None:
-            self._density = BM.uv_density(self.geo, self.tris)
+            self._density = BM.uv_density(self.geo, self.set_tris)
         return self._density
 
     def _stroke_cover_uncached(self, action):
@@ -643,10 +741,8 @@ class MaskBuilder:
         weight = true_step / step
         centers = []
         for s in action.get("strokes3D") or []:
-            pts = _bezier_points(s.get("points") or [], step)
-            mats = [None]
-            if s.get("duplicateCount", 0) >= 1:
-                mats.append(_mat(s["duplicateMatrix"]))
+            pts = _bezier_points(s.get("points") or [], step, bool(s.get("isClosed")))
+            mats = _duplicate_matrices(s)
             for dm in mats:
                 for p, pr, nrm in pts:
                     if dm is not None:
@@ -690,21 +786,54 @@ class MaskBuilder:
     def _uv_to_surface(self, uv):
         """Surface point, normal and triangle under UV points (NaN / -1 where
         a point is off the texture set's islands)."""
-        if self.__dict__.get("_uvlut") is None:
-            r = min(max(self.res, 1024), 2048)
-            pos, tid = self.geo.position_map(self.tris, r)
-            self._uvlut = (r, pos, tid)
-        r, pos, tid = self._uvlut
-        x = np.clip((uv[:, 0] * r).astype(int), 0, r - 1)
-        y = np.clip(((1 - uv[:, 1]) * r).astype(int), 0, r - 1)
-        t = tid[y, x]
-        p = pos[y, x].astype(np.float64)
+        if self.tile is not None:
+            p, t = self._uv_to_surface_tiles(uv)
+        else:
+            if self.__dict__.get("_uvlut") is None:
+                r = min(max(self.res, 1024), 2048)
+                pos, tid = self.geo.position_map(self.tris, r)
+                self._uvlut = (r, pos, tid)
+            r, pos, tid = self._uvlut
+            x = np.clip((uv[:, 0] * r).astype(int), 0, r - 1)
+            y = np.clip(((1 - uv[:, 1]) * r).astype(int), 0, r - 1)
+            t = tid[y, x]
+            p = pos[y, x].astype(np.float64)
         ok = (t >= 0) & ~np.isnan(p[:, 0])
         n = np.zeros_like(p)
         if ok.any():
             fn = self.geo.normal[t[ok]]
             n[ok] = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
         return p, n, np.where(ok, t, -1), ok
+
+    def _uv_to_surface_tiles(self, uv):
+        """One tile of a UDIM set: (surface points, triangles) under UV points
+        that are in the mesh's own UV space, so on ANY tile of the texture set
+        (u 1.3 is on tile 1002). The stamps are spheres on the surface, so a
+        stroke drawn on the next tile still reaches this one where the two
+        meet in 3D; the stamp engine then draws only this tile's texels."""
+        from .geometry import TileGeometry, tris_touching_tile
+        base = self.geo.base
+        luts = self.__dict__.setdefault("_uvluts", {})
+        r = min(max(self.res, 1024), 2048)
+        p = np.full((len(uv), 3), np.nan, np.float64)
+        t = np.full(len(uv), -1, np.int64)
+        cell = np.floor(uv).astype(np.int64)
+        for key in sorted(set(map(tuple, cell.tolist()))):
+            if key not in luts:
+                while len(luts) >= 4:               # each is a picture of a whole tile
+                    luts.pop(next(iter(luts)))
+                tris = tris_touching_tile(base, self.set_tris, key[0], key[1])
+                luts[key] = TileGeometry(base, key[0], key[1]).position_map(tris, r) if len(tris) else None
+            if luts[key] is None:
+                continue
+            pos, tid = luts[key]
+            sel = np.nonzero((cell[:, 0] == key[0]) & (cell[:, 1] == key[1]))[0]
+            loc = uv[sel] - np.array(key, np.float64)
+            x = np.clip((loc[:, 0] * r).astype(int), 0, r - 1)
+            y = np.clip(((1 - loc[:, 1]) * r).astype(int), 0, r - 1)
+            t[sel] = tid[y, x]
+            p[sel] = pos[y, x]
+        return p, t
 
     def _uv_stroke_cover(self, strokes, brush, hardness, flow=1.0, spacing=0.15, space=1):
         """Strokes painted in the 2D UV view (viewType 0): positions are UV
@@ -746,9 +875,7 @@ class MaskBuilder:
                     keep = np.r_[keep, len(p) - 1]
             p, n, ok, rad, t = p[keep], n[keep], ok[keep], rad[keep], t[keep]
             isl = np.where(t >= 0, self.geo.uv_island[np.maximum(t, 0)], -1)
-            mats = [None]
-            if st.get("duplicateCount", 0) >= 1 and UV_MIRROR:
-                mats.append(_mat(st["duplicateMatrix"]))
+            mats = _duplicate_matrices(st) if UV_MIRROR else [None]
             for dm in mats:
                 pm, nm = p, n
                 if dm is not None:
@@ -799,6 +926,8 @@ class MaskBuilder:
                 continue
             try:
                 self._eval_action(act, buf)
+            except MemoryError:         # not the action's fault: the caller frees memory and tries again
+                raise
             except Exception as e:  # keep going: a broken action must not lose the mask
                 self.warn("mask action %s could not be reproduced (%s)" % (act.get("__class"), e))
         return buf
@@ -819,7 +948,10 @@ class MaskBuilder:
             # A folder with its own blend mode is a greyscale mask of its own
             # that starts black (a test project's Shading mask paints white strokes into a
             # Multiply folder to keep only the painted part of a gradient).
-            sub = self.eval_actions(items, base=Buffer(self.res, 0.0, 1.0) if MASK_GROUP_BLACK else None)
+            # In Normal mode it only acts where something is in it (against per-layer truth
+            # of a real project: 12.8 wrong layer-texels per 100, 14.2 when it starts black).
+            black = MASK_GROUP_BLACK and mode not in (1, 2)
+            sub = self.eval_actions(items, base=Buffer(self.res, 0.0, 1.0) if black else None)
             sub.blend_onto(buf, mode, op)
         elif cls == "DataActionDecal":
             self._apply_decal(act, buf)
@@ -836,18 +968,122 @@ class MaskBuilder:
         elif cls == "DataActionPaint":
             cov = self._stroke_cover(act)
             if cov is not None:
-                col = (as_list(act.get("sourceColor")) or [{}])[0].get("color", [1, 1, 1])
-                buf.paint(cov, float(col[0]), float(act.get("opacity", 1.0)))
+                col = (as_list(act.get("sourceColor")) or [{}])[0].get("color") or [1, 1, 1]
+                buf.paint(cov, grey_of(col), float(act.get("opacity", 1.0)))
         elif cls == "DataActionEraser":
             cov = self._stroke_cover(act)
             if cov is not None:
                 buf.erase(cov, float(act.get("opacity", 1.0)))
         elif cls == "DataActionFilterLevels":
-            buf.v[:] = P.apply_levels(buf.v, act.get("levels") or {})
+            buf.v[:] = P.apply_levels(buf.v, act.get("levels") or {})     # a mask's values are linear
+        elif cls == "DataActionAnchor":
+            pass        # only marks a place other layers refer to (see _reference)
+        elif cls == "DataActionFilterColorSelection":
+            self._color_selection(act, buf)
+        elif cls == "DataActionFilterCompareOp":
+            self._compare(act, buf)
+        elif cls == "DataActionSmudge":
+            self.warn("smudge strokes can't be replayed and were skipped")
         elif isinstance(act.get("procedural"), dict):
             self._apply_procedural(act, buf)
         else:
             self.warn("mask action %s was skipped" % cls)
+
+    def _color_selection(self, act, buf):
+        """'Color selection' effect: where a picture (an ID map) shows one of
+        the chosen colours. Measured: distance between the display colours, a
+        linear fade from tolerance x hardness to tolerance."""
+        url = (act.get("sourceBitmap") or {}).get("urlToBitmapRes")
+        img = self.resource_image(url) if url and self.resource_image is not None else None
+        if img is None and url and url.startswith("resourcealias:"):
+            img = self.baked_map("id")
+        if img is None:
+            self.warn("colour selection without a readable ID map was skipped")
+            return
+        c = P.sample_uv(img, self.res, None, True, self.tile, smooth=False)
+        c = np.repeat(c[..., None], 3, -1) if c.ndim == 2 else c[..., :3]
+        tol = max(float(act.get("tolerance", 0.1)), 0.0)
+        near = np.full(c.shape[:2], np.inf, np.float32)
+        for col in act.get("selectedColors") or []:
+            v = np.asarray((col or {}).get("value") or [0, 0, 0], np.float32)[:3]
+            near = np.minimum(near, np.sqrt(((c - v) ** 2).sum(-1)))
+        start = tol * min(max(float(act.get("hardness", 1.0)), 0.0), 1.0)
+        eps = 1.5 / 255.0            # the picture is stored in 8 bits, the colours aren't
+        sel = np.clip((tol + eps - near) / max(tol - start, eps * 0.5), 0.0, 1.0)
+        out = np.asarray(act.get("outputColor") or [1, 1, 1], np.float32)
+        ground = {1: 0.0, 2: 1.0, 3: 0.5}.get(int(act.get("backgroundColor", 1)))
+        if ground is None:           # transparent: what is below stays
+            buf.v += (grey_of(out) - buf.v) * sel
+            buf.a += (1 - buf.a) * sel
+        else:
+            buf.v[:] = grey_of(out) * sel + ground * (1 - sel)
+            buf.a[:] = 1.0
+
+    def _compare(self, act, buf):
+        """'Compare mask' effect: left against right (0 the layers below, 1 this
+        layer, 2 a constant, 3 the mask so far), on Substance's own values.
+        Measured: 'greater' is a smoothstep (1 - hardness) wide around equal,
+        'within tolerance' fades from tolerance x hardness to tolerance.
+        Operation 0 is within tolerance, 1 less, 2 greater."""
+        flag = self.channel_flag(int(act.get("layerChannel", 0) or 0))
+
+        def side(which):
+            if which == 2:
+                return np.float32(act.get("constantValue", 0.5))
+            if which == 3:
+                return buf.v.copy()
+            if self.layer_channel is None:
+                return None
+            return self.layer_channel("this" if which == 1 else "below", flag)
+        left, right = side(int(act.get("operandLeft", 1))), side(int(act.get("operandRight", 0)))
+        if left is None or right is None:
+            self.warn("compare mask effect looks at something that can't be rebuilt here and was skipped")
+            return
+        hard = min(max(float(act.get("hardness", 0.9)), 0.0), 1.0)
+        op = int(act.get("operation", 2))
+        d = np.asarray(left - right, np.float64)
+        if op == 0:
+            tol = max(float(act.get("tolerance", 0.1)), 0.0)
+            m = 1.0 - P._smoothstep(tol * hard, tol + 1e-6, np.abs(d))
+        else:
+            w = (1.0 - hard) / 2.0
+            m = P._smoothstep(-w, w, d if op == 2 else -d)
+        buf.v[:] = m
+        buf.a[:] = 1.0
+
+    def _reference(self, src):
+        """(grey image, coverage) of an anchor point a mask's source refers to, or None."""
+        ref = src.get("reference") or {}
+        uid = ref.get("source")
+        found = self.find_anchor(uid) if self.find_anchor is not None else None
+        if found is None or uid in self._anchors_open:
+            return None
+        owner, where, actions = found
+        if where == "mask":
+            self._anchors_open.add(uid)
+            allowed = self._allowed
+            self._allowed = allowed[:1]
+            try:
+                self.enter(owner)
+                init = 1.0 if int(owner.get("maskInitial", 1)) == 1 else 0.0
+                img = self.eval_actions(actions, Buffer(self.res, value=init, alpha=1.0)).v
+            finally:
+                self._allowed = allowed
+                self._anchors_open.discard(uid)
+            cover = np.ones_like(img)
+        else:
+            flag = 1
+            for b in ref.get("bindings") or []:
+                if int(b.get("output", 0)) in (0, -1):
+                    flag = self.channel_flag(int(b.get("source", 0)))
+            got = self.content_of(uid, flag) if self.content_of is not None else None
+            if got is None:
+                return None
+            img, cover = got
+            if img.ndim == 3:
+                img = img.mean(-1)
+        lv = src.get("levels")
+        return (P.apply_levels(img, lv) if lv else img), cover
 
     def _apply_procedural(self, act, buf):
         """Filters (blur, bevel) and generators placed in a mask stack."""
@@ -859,15 +1095,15 @@ class MaskBuilder:
             v, a = P.blur(buf.v, buf.a, tw.get("intensity", 0.5), self.res)
             buf.v += (v - buf.v) * op
             buf.a += (a - buf.a) * op
-            self.warn("blur filter approximated")
-            return
-        if name == "bevel" and P.USE_BEVEL:
-            v = P.bevel(buf.v, tw.get("distance", -0.02), tw.get("smoothing", 0.5), self.res)
-            buf.v += (v - buf.v) * op
-            self.warn("bevel filter approximated")
             return
         if name == "bevel":
-            self.warn("bevel filter cannot be reproduced yet and was skipped (soft edges may differ)")
+            v = P.bevel(buf.v, float(tw.get("distance", -0.1)), float(tw.get("smoothing", 0.0)), self.res)
+            buf.v += (v - buf.v) * op
+            return
+        point = P.point_filter(name, tw)
+        if point is not None:
+            v = point(np.repeat(buf.v[..., None], 3, -1))[..., 0]
+            buf.v += (v - buf.v) * op
             return
         mask, label = P.generator(name, tw, self.baked_map)
         if mask is None:
@@ -885,119 +1121,156 @@ class MaskBuilder:
         for src in as_list(act.get("sources")):
             if not src:
                 continue
+            op = float(src.get("opacity", 1.0))
             if src.get("__class") == "DataSourceUniform":
-                return np.full((self.res, self.res), float(src["color"][0]), np.float32), full * float(src.get("opacity", 1.0))
+                v = np.full((self.res, self.res), grey_of(src.get("color") or [0, 0, 0]), np.float32)
+                got = self.project_fill(act, None)
+                return v, (full if got is None else got[1]) * op
+            if src.get("__class") == "DataSourceReference":
+                got = self._reference(src)
+                if got is None:
+                    self.warn("mask fill refers to an anchor point that can't be rebuilt and was skipped")
+                    return None
+                v, a = self.placed(act, got[0])
+                if float(got[1].min()) < 0.999:
+                    a = a * self.placed(act, got[1])[0]
+                return v, a * op
             url = _source_url(src)
             if url and self.resource_image is not None:
                 img = self.resource_image(url)
                 if img is not None:
                     # an image's own transparency limits where the fill acts
-                    got = self._project(act, lambda u, v: P.sample_at(img, u, v))
-                    if got is not None:
-                        g, a = got
-                        if g.ndim == 3:
-                            if g.shape[2] == 4:
-                                a = a * g[..., 3].astype(np.float32)
-                            g = g[..., :3].mean(-1)
-                        return g.astype(np.float32), a * float(src.get("opacity", 1.0))
-                    g = P.sample_uv(img, self.res, act.get("uvTransformation"), int(act.get("uvSamplingWrap", 3)) != 0)
-                    a = full
+                    g, a = self.placed(act, img)
                     if g.ndim == 3:
-                        if g.shape[2] == 4:
-                            a = g[..., 3].astype(np.float32)
-                        g = g[..., :3].mean(-1)
-                    return g.astype(np.float32), a * float(src.get("opacity", 1.0))
+                        if g.shape[2] in (2, 4):
+                            a = a * g[..., -1].astype(np.float32)
+                        g = g[..., :3].mean(-1) if g.shape[2] >= 3 else g[..., 0]
+                    return g.astype(np.float32), a * op
             if isinstance(src.get("procedural"), dict):
                 name = P.sbsar_name(src["procedural"])
                 if "gradient_linear" in (name or ""):
                     tw = P.tweaks(src["procedural"])
-                    got = self._project(act, lambda u, v: P.gradient_value(u, v, tw))
+                    got = self.project_fill(act, lambda u, v: P.gradient_value(u, v, tw))
                     if got is None:
-                        u, v = P.transform_uv(*P.texel_uv(self.res), act.get("uvTransformation"))
+                        u, v = P.transform_uv(*P.texel_uv(self.res, self.tile), act.get("uvTransformation"))
                         u, v, inside = P.wrap_coords(u, v, act.get("uvSamplingWrap", 3))
                         got = P.gradient_value(u, v, tw), inside.astype(np.float32)
-                    return got[0], got[1] * float(src.get("opacity", 1.0))
+                    return got[0], got[1] * op
                 mask, label = P.generator(name, P.tweaks(src["procedural"]), self.baked_map)
                 if mask is not None:
-                    self.warn("mask fill '%s' approximated as %s" % (name, label))
-                    return mask, full * float(src.get("opacity", 1.0))
+                    self.warn("generator '%s' approximated as %s" % (name, label))
+                    v, a = self.placed(act, mask)
+                    return v, a * op
                 self.warn("mask fill '%s' cannot be reproduced (%s) and was skipped" % (name, label))
+                return None
+            what = SOURCE_NAMES.get(src.get("__class"))
+            if what:
+                self.warn("%s in the mask cannot be reproduced and was skipped" % what)
                 return None
         self.warn("mask fill with an unsupported source was skipped")
         return None
 
-    def _project(self, act, sample):
-        """(value, alpha) of a fill seen through a planar or flat warp
-        projection, or None for UV-like projections. Other 3D projections are
-        approximated in UV space (with a warning)."""
+    def placed(self, act, img, colour=False):
+        """(picture, coverage) of a fill's picture where the fill puts it:
+        through its 3D projection, or scaled, turned, moved and cropped in UV
+        space. Substance does this with every kind of source, also with what a
+        generator or an anchor point gives, which already lies in the texture
+        set's own UVs (measured: a small copy of the whole UV layout)."""
+        got = self.project_fill(act, img, colour)
+        if got is not None:
+            return got
+        wrap = int(act.get("uvSamplingWrap", 3))
+        g = P.sample_uv(img, self.res, act.get("uvTransformation"), wrap != 0, self.tile)
+        if wrap == 3:
+            return g, np.ones((self.res, self.res), np.float32)
+        u, v = P.transform_uv(*P.texel_uv(self.res, self.tile), act.get("uvTransformation"))
+        return g, P.wrap_coords(u, v, wrap)[2].astype(np.float32)
+
+    def project_fill(self, act, source, colour=False):
+        """(picture, coverage) of a fill seen through a 3D projection (planar,
+        warp, tri-planar, spherical, cylindrical; see procedural.projection_views),
+        or None for a fill in UV space. `source`: an image, a function of (u, v),
+        or None for just the coverage. `colour`: the image holds display colours,
+        so tri-planar's views mix as linear light."""
         proj = int(act.get("projection", 0) or 0)
         if proj in P.UV_LIKE_PROJECTIONS:
             return None
-        if proj not in (P.PROJ_PLANAR, P.PROJ_WARP):
+        if proj not in P.PROJECTIONS_3D:
             self.warn("fill uses a %s projection; applied in UV space instead" % P.PROJECTION_NAMES.get(proj, str(proj)))
             return None
         if proj == P.PROJ_WARP and not P.warp_grid_is_flat(act):
             self.warn("deformed warp projection approximated as planar")
-        if self._frame is None:
-            # Projection boxes are in the .spp's stored mesh coordinates. Those
-            # are normalised when the project is created (centre 0, half
-            # extent 1), but NOT renormalised when the mesh is updated later:
-            # a test project's stored bounding box is off-centre and 5.6 long, and its
-            # Shading gradient only lands where Substance shows it with the
-            # stored coordinates as they are (checked against the per-layer
-            # export). Deriving a frame from the bounding box moved it to the
-            # chest.
-            self._frame = (np.zeros(3), 1.0)
-        warp = proj == P.PROJ_WARP
-        depth = float((act.get("dddGrid") or {}).get("depth", 1.0) or 1.0) if warp else 1.0
+        # Projection boxes are in the .spp's stored mesh coordinates. Those are
+        # normalised when the project is created, but NOT again when the mesh is
+        # updated later, so they are used as they are.
+        mats = [None]
+        sym = act.get("symmetry") or {}
+        if sym.get("enabled") and int(sym.get("count", 0) or 0) >= 1:
+            mats = _duplicate_matrices({"duplicateCount": sym.get("count"), "duplicateMatrix": sym.get("matrix")})
+        tris = self.tris
         # Meshes that share UV space (display copies) all write the same
         # texels. Draw the triangles the projection reaches last, so a texel
         # takes its position from a copy the projection actually covers.
-        cu, cv, cz = P.planar_coords(self.geo.centroid[self.tris], act, self._frame)
-        reach = np.abs(cz) <= depth * 1.05
-        if warp or int(act.get("dddWrap", 1)) == 0:
-            reach &= (cu > -0.05) & (cu < 1.05) & (cv > -0.05) & (cv < 1.05)
-        order = np.concatenate([self.tris[~reach], self.tris[reach]])
-        pos = self.geo.position_map(order, self.res)[0]
-        on = ~np.isnan(pos[..., 0])
-        u = np.zeros((self.res, self.res), np.float64)
-        v = np.zeros_like(u)
-        z = np.full_like(u, np.inf)
-        u[on], v[on], z[on] = P.planar_coords(pos[on], act, self._frame)
-        # Measured: a warp projection is always cropped to its square (repeat
-        # and crop settings make no difference) and only reaches surfaces with
-        # |local z| <= its depth (dddGrid.depth); planar repeats unless
-        # cropped (dddWrap 0) and reaches |local z| <= 1.
-        square = (u >= 0) & (u <= 1) & (v >= 0) & (v <= 1)
-        if PROJECTOR_DEPTH_CULL and act.get("depthCulling", True) and (square & on).any():
-            # depth culling (on by default): hide surfaces the projector can't
-            # see; every mesh occludes
-            occ = self.geo.T[self._in_mat] if PROJECTOR_OWN_SET_ONLY else self.geo.T
-            zbuf, cells = P.projector_depth(self.geo.V, occ, act, self._frame, far=-depth)
-            sq = square & on
-            ix = np.clip((u[sq] * cells).astype(np.int64), 0, cells - 1)
-            iy = np.clip((v[sq] * cells).astype(np.int64), 0, cells - 1)
-            hidden = np.zeros_like(square)
-            hidden[sq] = z[sq] < zbuf[iy, ix] - P.DEPTH_CULL_TOLERANCE
-            on = on & ~hidden
-        u, v = P.transform_uv(u, v, act.get("uvTransformation"))
-        u, v, inside = P.wrap_coords(u, v, 3 if warp else act.get("uvSamplingWrap", 3))
-        if warp or int(act.get("dddWrap", 1)) == 0:
-            inside &= square
-        inside &= np.abs(z) <= depth + 1e-6
-        val = np.asarray(sample(u, v), np.float32)
-        alpha = (inside & on).astype(np.float32)
+        reach = np.zeros(len(tris), bool)
+        fn = self.geo.normal[tris]
+        fn = fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)
+        for dm in mats:
+            c, n = _moved(self.geo.centroid[tris], fn, dm)
+            q = P.local_coords(c, act)
+            views, cover = P.projection_views(c, n, act)
+            near = np.abs(q[:, 2]) <= 1.05 if proj in (P.PROJ_PLANAR, P.PROJ_WARP) else np.ones(len(q), bool)
+            reach |= (cover > 0) & near
+        order = np.concatenate([tris[~reach], tris[reach]])
+        ys, xs, pos, nrm = self.geo.surface_points(order, self.res)
+        img = None if source is None or callable(source) else P.as_picture(source)
+        shape = () if img is None or img.shape[2] == 1 else (img.shape[2],)
+        val = np.zeros((self.res, self.res) + shape, np.float32)
+        alpha = np.zeros((self.res, self.res), np.float32)
+        wrap = 3 if proj == P.PROJ_WARP else int(act.get("uvSamplingWrap", 3))
+        for k0 in range(0, len(ys), 500000):
+            sl = slice(k0, k0 + 500000)
+            yy, xx = ys[sl], xs[sl]
+            v_out = np.zeros((len(yy),) + shape, np.float32)
+            a_out = np.zeros(len(yy), np.float32)
+            for dm in mats:
+                p_, n_ = _moved(pos[sl], nrm[sl], dm)
+                views, cover = P.projection_views(p_, n_, act)
+                if not (cover > 0).any():
+                    continue
+                v_sum = np.zeros((len(yy),) + shape, np.float32)
+                a_sum = np.zeros(len(yy), np.float32)
+                for u, v, share in views:
+                    u, v = P.transform_uv(u, v, act.get("uvTransformation"))
+                    u, v, inside = P.wrap_coords(u, v, wrap)
+                    k = (share * inside).astype(np.float32)
+                    a_sum += k
+                    if source is None:
+                        continue
+                    s = np.asarray(source(u, v) if img is None else P.sample_at(img, u, v), np.float32)
+                    if len(views) > 1 and colour and shape:
+                        s = np.concatenate([P._srgb_to_linear(s[..., :3]), s[..., 3:]], -1)
+                    v_sum += s * (k[:, None] if shape else k)
+                v_sum = v_sum / np.maximum(a_sum, 1e-6)[(...,) + (None,) * len(shape)]
+                if len(views) > 1 and colour and shape and source is not None:
+                    v_sum = np.concatenate([P._linear_to_srgb(v_sum[..., :3]), v_sum[..., 3:]], -1)
+                cover = (cover * a_sum).astype(np.float32)
+                better = cover > a_out
+                v_out[better], a_out[better] = v_sum[better], cover[better]
+            val[yy, xx], alpha[yy, xx] = v_out, a_out
         return val, alpha
 
     def geometry_mask(self, layer):
         """Coverage of the mesh parts a layer is limited to, or None."""
+        if self._tiles_enabled(layer) is not None:
+            # limited to UV tiles: all of this tile (padding included), or none of it
+            return None if self._tile_on(layer) else np.zeros((self.res, self.res), np.float32)
         keep = self._parts_enabled(layer)
         if keep is None:
             return None
         keep = keep & self._in_mat
         if keep.all() or (keep == self._in_mat).all():
             return None
-        return np.asarray(self.geo.rasterize(np.nonzero(keep)[0], self.res), np.float32) / 255.0
+        return np.asarray(self.geo.rasterize(np.nonzero(keep & self._in_tile)[0], self.res), np.float32) / 255.0
 
     def layer_mask(self, layer):
         """Final mask for a layer or folder as float [0,1], or None for no mask."""
@@ -1010,6 +1283,26 @@ class MaskBuilder:
         if geo is not None:
             mask = geo if mask is None else mask * geo
         return mask
+
+
+# sources Substance draws itself, which an .spp holds no picture of
+SOURCE_NAMES = {"DataSourceFont": "text", "DataSourceText": "text", "DataSourceVectorial": "a vector image",
+                "DataSourceVector": "a vector image", "DataSourceReference": "an anchor point"}
+
+
+def grey_of(colour):
+    """The value a colour has where Substance needs one number: the mean of its
+    three (linear) channels (measured)."""
+    c = [float(x) for x in list(colour)[:3]]
+    return sum(c) / len(c) if c else 0.0
+
+
+def _moved(pos, nrm, matrix):
+    """Surface points and normals as a symmetry copy of a projection sees them."""
+    if matrix is None:
+        return pos, nrm
+    inv = np.linalg.inv(matrix)
+    return pos @ inv[:3, :3].T + inv[:3, 3], nrm @ inv[:3, :3].T
 
 
 def _source_url(src, depth=0):

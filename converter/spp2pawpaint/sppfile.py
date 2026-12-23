@@ -33,6 +33,8 @@ CH_ROUGHNESS = 1 << 7
 CH_METALLIC = 1 << 13
 CH_NORMAL = 1 << 22
 
+BIT_AO = 23
+
 CHANNEL_NAMES = {
     CH_BASECOLOR: "basecolor", CH_HEIGHT: "height", CH_SPECULAR: "specular",
     CH_OPACITY: "opacity", CH_EMISSIVE: "emissive", CH_DISPLACEMENT: "displacement",
@@ -40,8 +42,7 @@ CHANNEL_NAMES = {
     CH_NORMAL: "normal",
 }
 
-# DataAdditionalMap.usage -> name. 0, 2, 3, 4, 5 seen in real files; 1 (AO) is
-# the remaining baker in Substance's order and is unverified.
+# DataAdditionalMap.usage -> name (all seen in real files).
 BAKED_USAGE = {0: "id", 1: "ao", 2: "curvature", 3: "world_normals", 4: "position", 5: "thickness"}
 
 # OpenGL internal formats seen in texture-cache entries.
@@ -111,6 +112,89 @@ def normalise_channel_ids(materials, version=None):
 OLD_STYLE_UP_TO_VERSION = 0x59
 
 
+# -- UV tiles (UDIM) ---------------------------------------------------------
+# A texture set made with the 'UV Tile' workflow (DataMaterial.useUVTiles) has
+# one texture per UV tile: DataMaterial.uvTiles lists them ('indices' = the
+# tile's place [u, v] in UV space; tile number = 1001 + u + 10 v), and the
+# result cache has one group of textures per tile, named by a hash of (u, v)
+# (measured on seven tiles of a test project, each told apart by its colour).
+_TILE_M = 0xc6a4a7935bd1e995
+_U64 = (1 << 64) - 1
+
+
+def tile_key(u, v):
+    """Name of the result-cache group of UV tile (u, v): a 64-bit hash-combine
+    of the two numbers. Tile (0, 0) gives 3864292196, the group every texture
+    set without UV tiles has."""
+    k = (int(v) * _TILE_M) & _U64
+    k ^= k >> 47
+    k = (k * _TILE_M) & _U64
+    return ((((int(u) & _U64) ^ k) * _TILE_M) + 0xe6546b64) & _U64
+
+
+def tile_number(u, v):
+    """The UDIM number of UV tile (u, v): 1001 is (0, 0), 1002 the tile to its right, 1011 the one above."""
+    return 1001 + int(u) + 10 * int(v)
+
+
+def uv_tiles(material):
+    """The active UV tiles of a texture set: [{'u', 'v', 'number', 'size'}],
+    sorted by number. 'size' is the tile's own texture size when it has one
+    (Substance lets a tile differ from its texture set), else None. A texture
+    set without the UV Tile workflow has the one tile (0, 0)."""
+    out = []
+    if material.get("useUVTiles"):
+        for t in material.get("uvTiles") or []:
+            if not isinstance(t, dict) or not t.get("active", True):
+                continue
+            ind = t.get("indices") or [0, 0]
+            try:
+                u, v = int(ind[0]), int(ind[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            size = None
+            if t.get("resolutionOverridden"):
+                lg = (t.get("resolutionLog2") or [0])[0]
+                if lg:
+                    size = 2 ** int(lg)
+            out.append({"u": u, "v": v, "number": tile_number(u, v), "size": size})
+    if not out:
+        out = [{"u": 0, "v": 0, "number": 1001, "size": None}]
+    out.sort(key=lambda t: t["number"])
+    return out
+
+
+def tile_index(blob):
+    """An image resource of a texture set with UV tiles (a baked mesh map) is
+    not a picture but a list of pictures, one per tile: 8 bytes holding
+    'S4TID', a version (u32, 1), the number of entries (u64), then per entry
+    u, v, the length of a name (three u32) and the name of the tile's own
+    image resource; all big-endian. Returns {(u, v): resource name}, or None
+    for an ordinary image. (Measured on mesh maps baked through the API in
+    Substance 12.2; which entry is which tile checked with the position map.)"""
+    if len(blob) < 20 or bytes(blob[1:6]) != b"S4TID":
+        return None
+    count = struct.unpack_from(">Q", blob, 12)[0]
+    out, off = {}, 20
+    for _ in range(min(count, 100000)):
+        if off + 12 > len(blob):
+            break
+        u, v, n = struct.unpack_from(">iiI", blob, off)
+        if off + 12 + n > len(blob):
+            break
+        out[(u, v)] = bytes(blob[off + 12:off + 12 + n]).decode("ascii", "replace")
+        off += 12 + n
+    return out
+
+
+def is_udim(material):
+    """True for a texture set that needs the per-tile route: it uses UV tiles
+    and has more than the one tile (0, 0)."""
+    if not material.get("useUVTiles"):
+        return False
+    return [(t["u"], t["v"]) for t in uv_tiles(material)] != [(0, 0)]
+
+
 def _proj_view_inverse(view16, proj16):
     """inverse(projection x view) in the stored (column-major) layout of the old 'projViewInvMatrix'."""
     v = np.asarray(view16, np.float64).reshape(4, 4).T
@@ -164,6 +248,69 @@ def normalise_document(root):
     return touched
 
 
+def old_fill_transforms(root):
+    """Files last saved by an older Substance (seen: document version 0x48)
+    keep two UV transforms per fill, 'uvTransformation0' and '...1', and no
+    'uvTransformation'. The only one seen in use is the first. Gives such
+    fills the field the converter reads; returns how many."""
+    plain = {"scaleFactors": [1.0, 1.0], "translation": [0.0, 0.0], "rotation": 0.0}
+    touched, stack = 0, [root]
+    while stack:
+        o = stack.pop()
+        if isinstance(o, list):
+            if o and isinstance(o[0], (dict, list)):
+                stack.extend(o)
+            continue
+        if not isinstance(o, dict):
+            continue
+        if o.get("__class") == "DataActionFill" and o.get("uvTransformation") is None:
+            pair = [t for t in (o.get("uvTransformation0"), o.get("uvTransformation1")) if isinstance(t, dict)]
+            used = [t for t in pair if any(t.get(k, v) != v for k, v in plain.items())]
+            if pair:
+                o["uvTransformation"] = (used or pair)[0]
+                touched += 1
+        stack.extend(v for k, v in o.items() if isinstance(v, (dict, list)) and k not in ("strokes", "strokes3D", "hits"))
+    return touched
+
+
+# What an instanced layer (DataLayerInstance) has of its own; everything else
+# is its source's, which can sit in another texture set.
+_INSTANCE_OWN = ("uid", "label", "enabled", "perChannelBlending", "colorTag", "geometryMaskType", "enabledGeometryMask",
+                 "enabledMeshDefault", "enabledMeshList", "enabledUVTileDefault", "enabledUVTileList")
+
+
+def resolve_instances(materials):
+    """Replace every instanced layer by a layer with its source's content and
+    mask and its own name, visibility and blending (measured: an instance
+    looks exactly like its source). Returns how many were replaced."""
+    by_uid, holders = {}, []
+    todo = [((st or {}).get("stack") or {}).get("items") or [] for m in materials or [] for st in (m or {}).get("stacks") or []]
+    while todo:
+        items = todo.pop()
+        for i, L in enumerate(items):
+            if not isinstance(L, dict):
+                continue
+            by_uid[L.get("uid")] = L
+            if L.get("__class") == "DataLayerInstance":
+                holders.append((items, i))
+            elif L.get("subStack"):
+                todo.append(L["subStack"].get("items") or [])
+    done = 0
+    for items, i in holders:
+        own, src = items[i], None
+        uid = own.get("model")
+        for _ in range(16):                 # an instance of an instance
+            src = by_uid.get(uid)
+            if src is None or src.get("__class") != "DataLayerInstance":
+                break
+            uid = src.get("model")
+        if src is None or src.get("__class") == "DataLayerInstance":
+            continue
+        items[i] = dict(src, **{k: own[k] for k in _INSTANCE_OWN if k in own})
+        done += 1
+    return done
+
+
 def decode_texture_cache(blob):
     """Return (header dict, array H x W x C) with row 0 at the TOP of the image.
 
@@ -209,6 +356,9 @@ class SppProject:
             self.channel_ids_are_indices = normalise_channel_ids(self.materials, self.doc_version)
             if self.doc_version is None or self.doc_version > OLD_STYLE_UP_TO_VERSION:
                 normalise_document(self.doc)
+            else:
+                old_fill_transforms(self.doc)
+            self.instances = resolve_instances(self.materials)
         else:
             self.doc, self.parse_report = {}, {"unknown_types": [], "errors": []}
         self._scene = None
@@ -234,17 +384,25 @@ class SppProject:
     def materials(self):
         return self.doc.get("materials") or []
 
-    def cached_channels(self, material):
+    def cached_channels(self, material, tile=None, only=None):
         """Map channel flag -> image array for a texture set's final result.
 
         Returns {} when Substance did not save a texture cache for it.
+        `tile` (u, v): the result of that UV tile of a texture set with UV
+        tiles (see tile_key); without it, the first group found, which is the
+        only one a texture set without UV tiles has. `only`: the channel
+        flags to decode (the others are skipped, which is much faster).
         """
         uid = material.get("sceneMaterialUID")
         grp = "texture-cache/%d" % uid
         if grp not in self.h5:
             return {}
         out, formats = {}, {}
-        for stack_key in self.h5[grp]:
+        keys = list(self.h5[grp])
+        if tile is not None:
+            want = str(tile_key(*tile))
+            keys = [k for k in keys if k == want]
+        for stack_key in keys:
             g = self.h5[grp][stack_key]
             names = [ch for ch in g if ch != "list"]
             # new files name the textures by the channel's bit number (see ids_are_indices)
@@ -253,6 +411,12 @@ class SppProject:
             if by_index:        # in the order an old file lists the same textures (by flag, as text)
                 names.sort(key=lambda ch: str(1 << int(ch)) if ch.isdigit() and int(ch) < 128 else ch)
             for ch in names:
+                if only is not None:
+                    if not ch.isdigit():
+                        continue
+                    f0 = int(ch)
+                    if ((1 << f0) if by_index and 0 <= f0 < 128 else f0) not in only:
+                        continue
                 try:
                     flag = int(ch)
                     hdr, img = decode_texture_cache(g[ch][()].tobytes())
@@ -265,6 +429,8 @@ class SppProject:
                 out[flag] = img
                 formats[flag] = hdr.get("internalFormat")
             break  # one stack per texture set in practice
+        if only is not None:
+            return out
         if not hasattr(self, "_cache_formats"):
             self._cache_formats = {}
         self._cache_formats[uid] = formats
@@ -274,26 +440,69 @@ class SppProject:
         """OpenGL formats of the textures cached_channels(material) returned: {channel flag: format}."""
         return dict(getattr(self, "_cache_formats", {}).get(material.get("sceneMaterialUID")) or {})
 
+    def find_anchor(self, uid):
+        """Where anchor point `uid` sits: (its layer or folder, "mask" or
+        "content", the enabled-or-not actions below it), or None."""
+        if getattr(self, "_anchors", None) is None:
+            self._anchors = found = {}
+
+            def actions(items, layer, where, before):
+                for a in items or []:
+                    if not isinstance(a, dict):
+                        continue
+                    if a.get("__class") == "DataActionAnchor":
+                        found.setdefault(a.get("uid"), (layer, where, list(before)))
+                    elif a.get("__class") == "DataActionGroup":
+                        actions((a.get("subStack") or {}).get("items"), layer, where, list(before))
+                    before.append(a)
+
+            def layers(items):
+                for L in items or []:
+                    if not isinstance(L, dict):
+                        continue
+                    actions((L.get("actions") or {}).get("items"), L, "content", [])
+                    actions((L.get("maskActions") or {}).get("items"), L, "mask", [])
+                    layers((L.get("subStack") or {}).get("items"))
+            for m in self.materials:
+                for st in (m or {}).get("stacks") or []:
+                    layers(((st or {}).get("stack") or {}).get("items"))
+        return self._anchors.get(uid)
+
     # -- embedded resources -------------------------------------------------
     def resource_name(self, url):
         """Map a document URL like '/Body_normal_base?version=<sha>.image' to
         its HDF5 dataset name, or None (aliases, external resources)."""
         if not url or url.startswith("resourcealias:"):
             return None
-        m = re.search(r"version=([0-9a-fA-F]+)\.(\w+)", url)
+        # Usually 'version=<sha>.image'. Mesh maps baked in Substance 12.2 and
+        # saved in the same session are named by the bare <sha>, without the
+        # extension, in the URL and in the file alike.
+        m = re.search(r"version=([0-9a-fA-F]+)(\.\w+)?", url)
         if m:
-            name = "resources/%s.%s" % (m.group(1), m.group(2))
-            return name if name in self.h5 else None
+            for ext in (m.group(2) or "", ".image", ""):
+                name = "resources/%s%s" % (m.group(1), ext)
+                if name in self.h5 and isinstance(self.h5[name], h5py.Dataset):
+                    return name
         return None
 
-    def resource_image(self, url):
-        """Decode an embedded image resource to an array (row 0 = top), or None."""
+    def resource_image(self, url, tile=None):
+        """Decode an embedded image resource to an array (row 0 = top), or None.
+        `tile` (u, v): for a resource that holds one picture per UV tile (see
+        tile_index), that tile's; without it, tile (0, 0)'s."""
         name = self.resource_name(url)
         if not name:
             return None
         from .images import decode_resource_image
         try:
-            return decode_resource_image(self._bytes(name))
+            blob = self._bytes(name)
+            tiles = tile_index(blob)
+            if tiles is not None:
+                key = (0, 0) if tile is None else (int(tile[0]), int(tile[1]))
+                part = "resources/%s" % tiles.get(key, "")
+                if key not in tiles or part not in self.h5:
+                    return None
+                blob = self._bytes(part)
+            return decode_resource_image(blob)
         except Exception:
             return None
 

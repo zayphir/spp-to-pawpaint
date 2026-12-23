@@ -181,7 +181,9 @@ def build_specs(export_dir, ts_entry, mapdir, res, warn, normal_convention="open
     # for rebuilt layers.
     dissolved = set()
     for i, L in enumerate(layers):
-        if L.get("type") == "Folder" and L.get("substanceBlend") == "Passthrough":
+        # (not a hidden or a half-transparent folder: its layers would all show, or show fully)
+        if (L.get("type") == "Folder" and L.get("substanceBlend") == "Passthrough" and L.get("visible", True)
+                and (not per_channel or float(L.get("opacity", 1.0)) >= 0.999)):
             fid = L.get("id", i)
             for j, M in enumerate(layers):
                 p, nested = M.get("parent"), False

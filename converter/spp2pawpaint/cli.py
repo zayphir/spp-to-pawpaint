@@ -32,7 +32,7 @@ from . import vram
 from .geometry import Geometry
 from .glb import write_glb
 from .layers import MaterialConverter
-from .sppfile import SppProject
+from .sppfile import SppProject, is_udim, uv_tiles
 
 ALLOWED_RES = (512, 1024, 2048, 4096)
 UNIT_FACTORS = {"cm": 0.01, "m": 1.0, "mm": 0.001, "in": 0.0254}
@@ -51,18 +51,18 @@ def _folder_name(name, taken):
 def pick_resolution(materials, requested=None):
     if requested:
         return min(ALLOWED_RES, key=lambda r: abs(r - requested))
-    best = 0
-    for m in materials:
-        lg = (m.get("resolutionLog2") or [11, 11])[0]
-        best = max(best, 2 ** int(lg))
-    best = min(max(best, 512), 4096)
-    return min(ALLOWED_RES, key=lambda r: abs(r - best))
+    return max([native_size(m) for m in materials] or [512])
+
+
+def _own_size(material):
+    """The longer side of a texture set in Substance (a set can be 1024 x 2048;
+    PawPaint's materials are square, so the shorter side is stretched)."""
+    return 2 ** max(int(x) for x in (material.get("resolutionLog2") or [11, 11])[:2])
 
 
 def native_size(material):
     """A texture set's own size in Substance, as a size PawPaint has (512 to 4096)."""
-    lg = (material.get("resolutionLog2") or [11, 11])[0]
-    own = min(max(2 ** int(lg), 512), 4096)
+    own = min(max(_own_size(material), 512), 4096)
     return min(ALLOWED_RES, key=lambda r: abs(r - own))
 
 
@@ -187,26 +187,38 @@ def _convert(spp_path, out_dir, resolution, layers, flat, baked, check, mesh_uni
     mats = [m for m in proj.materials if m]
     log("  %d texture sets, %d mesh parts, %d triangles" % (len(mats), len(scene.parts), len(geo.T)))
     # which texture set goes with which material of the model: for reports, in log.txt
-    detail = getattr(log, "detail", log)
+    note = getattr(log, "detail", log)          # (`detail` is the CPU detail setting)
     mesh_names = list(getattr(scene, "mesh_material_names", None) or scene.material_names)
-    detail("  the model's materials: %s" % (", ".join("'%s'" % n for n in mesh_names) or "none"))
+    note("  the model's materials: %s" % (", ".join("'%s'" % n for n in mesh_names) or "none"))
     for _, old, new in getattr(scene, "renamed", None) or []:
         log("  texture set '%s' is the model's material '%s' (renamed in Substance); "
             "the material gets the texture set's name" % (new, old))
     set_names = set(m.get("sceneMaterialName") or "Material" for m in mats)
     bare = [n for n in scene.material_names if n not in set_names]
     if bare:
-        detail("  no texture set for the model's material%s %s" % ("s" if len(bare) > 1 else "",
+        note("  no texture set for the model's material%s %s" % ("s" if len(bare) > 1 else "",
                                                                   ", ".join("'%s'" % n for n in bare)))
-    if any(m.get("useUVTiles") for m in mats):
-        warnings.append("This is a UDIM project; only UV tile 1001 is converted for now.")
+    udim_sets = [m for m in mats if is_udim(m)]
+    if udim_sets:
+        for m in udim_sets:
+            log("  texture set '%s' has UV tiles (UDIM): %s" % (
+                m.get("sceneMaterialName") or "Material", ", ".join(str(t["number"]) for t in uv_tiles(m))))
+        warnings.append("This project uses UV tiles (UDIM): %s. Every tile is converted. Importing them needs "
+                        "PawPaint 1.29 or newer; an older PawPaint only gets UV tile 1001."
+                        % ", ".join("%s (%d tiles)" % (m.get("sceneMaterialName") or "Material", len(uv_tiles(m)))
+                                    for m in udim_sets))
 
     # mesh, back at its original size when Substance recorded it
     scale = 1.0
     if mesh_units != "raw" and scene.normalize_scale:
         scale = UNIT_FACTORS.get(mesh_units, 0.01) / scene.normalize_scale
     log("Writing mesh: model.glb" + ("" if scale == 1.0 else " (original size, %s)" % mesh_units))
-    write_glb(scene, os.path.join(out_dir, "model.glb"), scale)
+    tiled = {m.get("sceneMaterialName") or "Material" for m in udim_sets}
+    moved = write_glb(scene, os.path.join(out_dir, "model.glb"), scale,
+                      keep_tiles={i for i, n in enumerate(scene.material_names) if n in tiled})
+    if moved:
+        log("  UVs outside the first tile moved into it (Substance repeats the texture there, PawPaint would "
+            "show a blank UV tile): %s" % ", ".join(sorted(moved)))
 
     # exact layers from the Substance companion exporter, if present
     export_dir = X.find_export(spp_path, substance_export)
@@ -275,6 +287,8 @@ def _convert(spp_path, out_dir, resolution, layers, flat, baked, check, mesh_uni
     from . import refine
     refine.WORKERS = max(int(workers or 0), 0)
 
+    if getattr(proj, "instances", 0):
+        log("  %d instanced layers (each becomes a layer of its own)" % proj.instances)
     taken = set()
     entries = []
 
@@ -390,13 +404,21 @@ def _convert_sets(proj, geo, scene, mats, sizes, out_dir, entries, warnings, lay
                 pass
         t = time.time()
         entry = {"name": name, "bundle": "materials/%s" % folder, "layers": 0, "match": None,
-                 "nativeResolution": 2 ** int((m.get("resolutionLog2") or [11])[0]),
+                 "nativeResolution": _own_size(m),
                  "resolution": res, "inMesh": scene_index is not None}
         own = (getattr(scene, "mesh_material_names", None) or [])[scene_index:scene_index + 1] if scene_index is not None else []
         if own and own[0] and own[0] != name:
             # the material's name in the mesh itself, for importing onto the user's own model file
             entry["meshMaterial"] = own[0]
         try:
+            if is_udim(m):
+                _convert_udim_set(proj, geo, m, scene_index, res, os.path.join(out_dir, "materials", folder), log,
+                                  pool, engine, lossless, layers, flat, baked, check, export, entry, warnings, t)
+                entries.append(entry)
+                gc.collect()
+                if saved:
+                    saved()
+                continue
             mc = MaterialConverter(proj, geo, m, scene_index, res, os.path.join(out_dir, "materials", folder), log, pool,
                                    engine=engine, lossless=lossless)
             exact_specs = None
@@ -418,6 +440,8 @@ def _convert_sets(proj, geo, scene, mats, sizes, out_dir, entries, warnings, lay
                     score = None
             entry.update(layers=len(manifest["layers"]), match=score, exact=exact_specs is not None,
                          baked=sorted(mc.baked_files), videoMemoryMB=int(round(vram.need_mb(manifest, res))))
+            if mc.default_roughness():
+                entry["defaultRoughness"] = True
             how = ("exact layers from Substance" if exact_specs is not None else
                    "" if score is None else "rebuilt layers match Substance on %.1f%% of pixels" % (score * 100))
             log("  %d layers%s (%s)" % (entry["layers"], ", " + how if how else "", _took(time.time() - t)))
@@ -436,6 +460,26 @@ def _convert_sets(proj, geo, scene, mats, sizes, out_dir, entries, warnings, lay
         gc.collect()
         if saved:
             saved()
+
+
+def _convert_udim_set(proj, geo, m, scene_index, res, folder, log, pool, engine, lossless, layers, flat, baked,
+                      check, export, entry, warnings, t):
+    """A texture set with UV tiles: tile by tile, merged into one layer stack (udim.py)."""
+    from .udim import UdimConverter
+    name = entry["name"]
+    mc = UdimConverter(proj, geo, m, scene_index, res, folder, log, pool, engine=engine, lossless=lossless)
+    entry["udimTiles"] = [t_["number"] for t_ in mc.tiles]
+    if export and any(t_.get("name") == name for t_ in export.get("textureSets", [])):
+        warnings.append("%s: the layers exported from Substance are not used for a texture set with UV tiles "
+                        "yet; its layers are rebuilt from the project instead" % name)
+    manifest = mc.convert(include_layers=layers, include_flat=flat, include_baked=baked, check=check)
+    score = mc.score
+    entry.update(layers=len(manifest["layers"]), match=score, exact=False, baked=sorted(mc.baked_files),
+                 videoMemoryMB=int(round(vram.need_mb(manifest, res))))
+    how = "" if score is None else "rebuilt layers match Substance on %.1f%% of pixels" % (score * 100)
+    log("  %d layers on %d UV tiles%s (%s)" % (entry["layers"], len(mc.tiles), ", " + how if how else "",
+                                              _took(time.time() - t)))
+    warnings.extend(mc.warnings)
 
 
 def _took(seconds):

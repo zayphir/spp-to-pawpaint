@@ -55,6 +55,10 @@ class Geometry:
         self._E2 = self.V[self.T[:, 2]] - A
         self.normal = np.cross(self._E1, self._E2)
         self.centroid = A + (self._E1 + self._E2) / 3.0
+        # the mesh's own vertex normals (3D projections use them), or None
+        self.VN = (np.concatenate([p.normals for p in scene.parts]).astype(np.float64)
+                   if scene.parts and all(p.normals is not None and len(p.normals) == len(p.positions)
+                                          for p in scene.parts) else None)
         self._uv_island = None
         self._mesh_island = None
         bmin, bmax = self.V.min(0), self.V.max(0)
@@ -323,9 +327,21 @@ class Geometry:
         out[m] = np.asarray(tris)[code[m] - 1]
         return out
 
+    def surface_points(self, tris, res):
+        """The texels a texture set covers: (rows, columns, 3D positions,
+        smooth unit normals), one entry per texel."""
+        ys, xs, pos, nrm = self._surface(self.triangle_id_map(tris, res), res, normals=True)
+        return ys, xs, pos, nrm
+
     def position_map(self, tris, res):
         """Per-texel 3D surface position for a texture set (NaN where empty)."""
         tid = self.triangle_id_map(tris, res)
+        ys, xs, pos, _ = self._surface(tid, res)
+        out = np.full((res, res, 3), np.nan, np.float32)
+        out[ys, xs] = pos
+        return out, tid
+
+    def _surface(self, tid, res, normals=False):
         ys, xs = np.nonzero(tid >= 0)
         t = tid[ys, xs]
         uvp = self.uv_pixels(t, res)  # (n, 3, 2)
@@ -346,8 +362,65 @@ class Geometry:
         # triangle; renormalise so they stay on its surface
         wsum = np.maximum(w0 + w1 + w2, 1e-12)
         w0, w1, w2 = w0 / wsum, w1 / wsum, w2 / wsum
-        P = self.V[self.T[t]]
+        T = self.T[t]
+        P = self.V[T]
         pos = P[:, 0] * w0[:, None] + P[:, 1] * w1[:, None] + P[:, 2] * w2[:, None]
-        out = np.full((res, res, 3), np.nan, np.float32)
-        out[ys, xs] = pos
-        return out, tid
+        nrm = None
+        if normals:
+            face = self.normal[t]
+            nrm = face
+            if self.VN is not None:
+                N = self.VN[T]
+                nrm = N[:, 0] * w0[:, None] + N[:, 1] * w1[:, None] + N[:, 2] * w2[:, None]
+                nrm = np.where((np.abs(nrm).sum(1) > 1e-6)[:, None], nrm, face)
+            nrm = nrm / np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-12)
+        return ys, xs, pos, nrm
+
+
+class TileGeometry(Geometry):
+    """One UV tile of a mesh whose UVs span several tiles (UDIM): the same
+    mesh with its UVs moved so that tile (u, v) is the 0..1 square. Whatever is
+    drawn in UV space through this view lands in that tile's texture (the
+    other tiles' triangles fall outside the picture), while everything in 3D
+    (rays, islands, mirrors) is the whole mesh's, shared with `base`."""
+
+    def __init__(self, base, u, v):   # no Geometry.__init__: nothing is rebuilt
+        self.base = base
+        self.tile = (int(u), int(v))
+        self.UV = base.UV - np.array([float(u), float(v)])
+
+    def __getattr__(self, name):
+        # only reached for what this view doesn't hold itself: the base's arrays and caches
+        if name == "base":
+            raise AttributeError(name)
+        return getattr(self.base, name)
+
+    uv_island = property(lambda self: self.base.uv_island)
+    mesh_island = property(lambda self: self.base.mesh_island)
+    welded = property(lambda self: self.base.welded)
+    tri_radius = property(lambda self: self.base.tri_radius)
+
+    def _bound2(self):
+        return self.base._bound2()
+
+    def mirror_tris(self, tris, matrix, candidates):
+        return self.base.mirror_tris(tris, matrix, candidates)
+
+
+def tri_tiles(geo):
+    """Per triangle: the UV tile (u, v) its UV centre lies in (cached on the mesh)."""
+    base = getattr(geo, "base", geo)
+    t = base.__dict__.get("_tri_tiles")
+    if t is None:
+        t = base._tri_tiles = np.floor(base.UV[base.T].mean(1)).astype(np.int64)
+    return t
+
+
+def tris_touching_tile(geo, tris, u, v):
+    """Those of `tris` whose UV bounding box overlaps tile (u, v) of the mesh's own UVs."""
+    base = getattr(geo, "base", geo)
+    tris = np.asarray(tris)
+    uv = base.UV[base.T[tris]]
+    lo, hi = uv.min(1), uv.max(1)
+    keep = (hi[:, 0] > u) & (lo[:, 0] < u + 1) & (hi[:, 1] > v) & (lo[:, 1] < v + 1)
+    return tris[keep]

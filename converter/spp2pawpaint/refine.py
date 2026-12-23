@@ -252,8 +252,7 @@ class Leaf:
         self.src = None            # what our model multiplies in besides the mask (fill opacity * image alpha)
         self.anc_op = 1.0
         self.fittable = False
-        disabled = node.get("disabled") or ()
-        if "albedo" in disabled:
+        if any("albedo" in (n.get("disabled") or ()) for n in [node] + list(ancestors)):
             return
         if self.kind == "paint" and "albedo" in (c.get("channels") or {}):
             v, a = c["channels"]["albedo"]
@@ -346,6 +345,119 @@ BAKE_SHARE = 0.10          # bake a layer's texture when this share of its own a
 BAKE_MIN_TEXELS = 256
 
 
+# A trusted layer can still be wrong in one place: a picture in its mask that the
+# replay put where Substance has none (a user's project: a small copy of the
+# whole UV layout on the character's leg). Too small a share of the layer to
+# lose the trust, and where the mask is wrongly EMPTY the wrong texels count
+# against the layer below. So after the fit: where one trusted layer alone,
+# fully on or fully off, explains a big coherent area, and it already is so all
+# around that area, its mask is corrected there.
+REPAIR_MIN_SHARE = 0.0005  # of the texture; smaller areas are left to the detail fix
+REPAIR_GRID = 1024         # the search looks at this many texels per side
+REPAIR_RING = 0.6          # share of the surroundings that must agree
+REPAIR_ROUNDS = 4
+
+
+def _opened(m, r):
+    """The parts of a yes/no picture at least 2r + 1 texels wide."""
+    from .masks import _dilate
+    a = 255 - _dilate(np.where(m, 0, 255).astype(np.uint8), r)
+    return (_dilate(a, r) > 0) & m
+
+
+def _repair(leaves, masks, trusted, still, inside, cache, res, dom_n, dom_bad):
+    """Correct the masks of trusted layers in place, see REPAIR_MIN_SHARE.
+    `still`: the texels that are wrong after the fit. Keeps the fit's counts of
+    where each layer is the one on top, and how often that is wrong, up to
+    date (the layer below must not get a new texture for this). Returns
+    [(layer index, texels)]."""
+    from .masks import _dilate
+    step = max(1, res // REPAIR_GRID)
+    least = max(16, int(REPAIR_MIN_SHARE * (res // step) ** 2))
+    cand = [i for i in sorted(trusted) if leaves[i].fittable and leaves[i].color is not None]
+    done = []
+    if not cand or int(still[::step, ::step].sum()) < least:
+        return done
+
+    def rows_of(y0, y1, sel):
+        """Layer colours, coverages and Substance's colour at chosen texels of rows y0:y1."""
+        n = (y1 - y0) * res
+        idx = np.nonzero(sel.reshape(-1))[0]
+        colsT = take_cols(turn_cols(_cols(leaves, y0, y1, n, {})), idx)
+        K = _final_k(leaves, masks, y0, y1, n)[:, idx]
+        return idx, colsT, K, _turned(_f(cache[y0:y1]).reshape(-1, 3)[idx])
+
+    def full(L, y0, y1, idx):
+        n = (y1 - y0) * res
+        m = L._part(L.src, y0, y1, n)[idx]
+        return m, L.op * L.anc_op * L._part(L.pp_cov, y0, y1, n)[idx] * m
+
+    for _ in range(REPAIR_ROUNDS):
+        grid = np.zeros((res, res), bool)
+        grid[::step, ::step] = _opened(still[::step, ::step], 1)
+        if int(grid.sum()) < least:
+            break
+        g = (res + step - 1) // step
+        hits = {(i, on): np.zeros((g, g), bool) for i in cand for on in (False, True)}
+
+        def search(y0):
+            y1 = min(res, y0 + 256)
+            if not grid[y0:y1].any():
+                return
+            idx, colsT, K, C = rows_of(y0, y1, grid[y0:y1])
+            yy, xx = (idx // res + y0) // step, (idx % res) // step
+            for (i, on), out in hits.items():
+                k = full(leaves[i], y0, y1, idx)[1] if on else np.zeros(len(idx), np.float32)
+                changed = np.abs(k - K[i]) > 0.5
+                if changed.any():
+                    K2 = K.copy()
+                    K2[i] = k
+                    out[yy, xx] = changed & (np.abs(forward_turned(leaves, colsT, K2, len(idx)) - C).max(0) <= TOL)
+        on_threads(search, range(0, res, 256))
+        ok_near = inside[::step, ::step] & ~still[::step, ::step]
+        best = None
+        for (i, on), h in hits.items():
+            h = _opened(h, 1)
+            area = int(h.sum())
+            if area < least:
+                continue
+            ring = (_dilate(h.astype(np.uint8), 3) > 0) & ok_near
+            m = masks[i][::step, ::step][ring]
+            agree = float((m > 127).mean() if on else (m < 128).mean()) if m.size else 0.0
+            if agree >= REPAIR_RING and (best is None or area * agree > best[0]):
+                best = (area * agree, i, on, h)
+        if best is None:
+            break
+        _, i, on, h = best
+        where = np.repeat(np.repeat(_dilate(h.astype(np.uint8), 2) > 0, step, 0), step, 1)[:res, :res] & still
+        count = [0]
+
+        def apply(y0):
+            y1 = min(res, y0 + 256)
+            if not where[y0:y1].any():
+                return
+            idx, colsT, K, C = rows_of(y0, y1, where[y0:y1])
+            m, k = full(leaves[i], y0, y1, idx) if on else (np.zeros(len(idx), np.float32),) * 2
+            K2 = K.copy()
+            K2[i] = k
+            good = np.abs(forward_turned(leaves, colsT, K2, len(idx)) - C).max(0) <= TOL
+            for kk, sign in ((K, -1), (K2, 1)):
+                dom, vis = dominant(leaves, kk, len(idx))
+                top = dom[good & (vis >= 0.97) & (dom >= 0)]
+                np.add.at(dom_n, top, sign)
+                if sign < 0:                    # it was wrong there, and now it isn't
+                    np.add.at(dom_bad, top, -1)
+            masks[i][y0:y1].reshape(-1)[idx[good]] = (np.clip(m[good], 0, 1) * 255 + 0.5).astype(np.uint8)
+            still[y0:y1].reshape(-1)[idx[good]] = False
+            count[0] += int(good.sum())
+        for y0 in range(0, res, 256):
+            apply(y0)
+        if not count[0]:
+            break
+        done.append((i, count[0]))
+    return done
+
+
 def _cols(leaves, y0, y1, n, baked):
     """Colour of every layer for rows y0:y1. `baked`: {layer index: texture} replaces a layer's own colour."""
     cols = []
@@ -425,7 +537,7 @@ def _fit_strip(job):
     solid = inside & (vis >= 0.97) & (dom >= 0)
     np.add.at(dn, dom[solid], 1)
     np.add.at(db, dom[solid & (err > TOL)], 1)
-    return new, int(inside.sum()), int(bad.sum()), dn, db
+    return new, int(inside.sum()), int(bad.sum()), dn, db, (inside & (err > TOL)).reshape(h, res)
 
 
 def _check_strip(job):
@@ -602,7 +714,9 @@ def _fit(mc, cache_rgb, coverage, log=print):
     n_in = n_bad0 = 0
     dom_n = np.zeros(len(leaves), np.int64)
     dom_bad = np.zeros(len(leaves), np.int64)
-    for (y0, y1), (strip, a, b, dn, db) in zip(spans, parts):
+    wrong = np.zeros((res, res), bool)
+    for (y0, y1), (strip, a, b, dn, db, w) in zip(spans, parts):
+        wrong[y0:y1] = w
         for li in range(len(leaves)):
             masks[li][y0:y1] = strip[li]
         n_in += a
@@ -611,6 +725,11 @@ def _fit(mc, cache_rgb, coverage, log=print):
         dom_bad += db
     del parts
     lap("fit")
+    for li, count in _repair(leaves, masks, trusted, wrong, covm, cache_rgb, res, dom_n, dom_bad):
+        log("      '%s': the mask was off in one large area; corrected there (%d texels)"
+            % ((leaves[li].spec or {}).get("name") or "layer", count))
+    del wrong
+    lap("repair")
     # layers whose own area is consistently off: their content isn't flat
     bake_ids = [li for li in normal
                 if dom_n[li] >= BAKE_MIN_TEXELS and dom_bad[li] > BAKE_SHARE * dom_n[li]]
@@ -664,6 +783,7 @@ def _fit(mc, cache_rgb, coverage, log=print):
             resid[grow, :3] = cache_rgb[..., :3][grow]
             resid[grow, 3] = 255
     stats["estimated"] = estimated
+    stats["edge"] = edge
     lap("detail fix")
     detail = getattr(log, "detail", None)
     if detail is not None and time.time() - t_start >= 2.0:
@@ -1124,6 +1244,12 @@ def solve(leaves, cols, K, C, bad, normal, blends, evidence, y0, y1, n, trusted=
 SCALAR_SPREAD = 3.0 / 255.0   # a layer's value is uniform when its texels vary less than this
 
 
+def channel_op(node, cid):
+    """(blend, opacity) of a node for one channel: its own, or the layer's."""
+    own = (node.get("chan") or {}).get(cid)
+    return own if own is not None else (node.get("mode", "Normal"), float(node.get("op", 1.0)))
+
+
 def fit_scalars(mc, new, coverage, targets):
     """Per layer and scalar channel (roughness, metallic): the value Substance
     shows where that layer is the one on top. Only layers that carry the
@@ -1133,17 +1259,24 @@ def fit_scalars(mc, new, coverage, targets):
     leaves = [Leaf(n, anc, res) for n, anc in collect(mc._stack[0])]
     covm = coverage > 0.5
     out = {}
+    ops = {}                     # (channel, layer) -> its opacity for that channel, folders included
     carriers = {}
     for cid in targets:
         idx = []
         for li, L in enumerate(leaves):
             c = L.node.get("content") or {}
-            if cid in (L.node.get("disabled") or ()):
+            if any(cid in (n.get("disabled") or ()) for n in [L.node] + list(L.ancestors)):
                 continue
+            if ((L.spec or {}).get("spp") or {}).get("role") == "black_base":
+                continue                # Substance's own default: not to be painted over
             has = (cid in (c.get("values") or {}) or cid in (c.get("maps") or {})
                    or cid in (c.get("channels") or {}))
-            if has and L.op > 0 and L.anc_op > 0:
+            op = channel_op(L.node, cid)[1]
+            for f in L.ancestors:
+                op *= channel_op(f, cid)[1]
+            if has and op > 0:
                 idx.append(li)
+                ops[cid, li] = op
         carriers[cid] = idx
     for cid, T in targets.items():
         # who is on top for this channel: only layers that carry it count
@@ -1156,15 +1289,17 @@ def fit_scalars(mc, new, coverage, targets):
                 L = leaves[li]
                 c = L.node.get("content") or {}
                 cov = c["channels"][cid][1] if L.kind == "paint" else None
-                Kf[li] = L.op * L.anc_op * L._part(cov, y0, y1, n) * _f(new[id(L.node)][y0:y1]).reshape(-1)
+                Kf[li] = ops[cid, li] * L._part(cov, y0, y1, n) * _f(new[id(L.node)][y0:y1]).reshape(-1)
             Tr = np.ones(n, np.float32)
             best = np.zeros(n, np.float32)
             dom = np.full(n, -1, np.int64)
             for li in sorted(carriers[cid], reverse=True):
                 w = Kf[li] * Tr
-                better = w > best
-                best = np.where(better, w, best)
-                dom = np.where(better, li, dom)
+                if channel_op(leaves[li].node, cid)[0] == "Normal":
+                    better = w > best
+                    best = np.where(better, w, best)
+                    dom = np.where(better, li, dom)
+                # (a layer that blends changes what is seen there, but is not itself what is seen)
                 Tr = Tr * (1 - Kf[li])
             dom = np.where(covm[y0:y1].reshape(-1) & (best >= 0.97), dom, -1)
             doms[y0:y1] = dom.reshape(y1 - y0, res)

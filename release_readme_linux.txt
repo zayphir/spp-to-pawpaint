@@ -5,7 +5,7 @@ EARLY RELEASE - STILL BEING WORKED ON
   The picture in PawPaint matches Substance very closely, because every material gets
   an exact copy of Substance's result. The editable layers underneath are rebuilt, and
   not every layer comes out 100% perfect: hand-painted masks can differ slightly at
-  their edges, and Substance-only effects (fur filters, generators, smart masks, some
+  their edges, and Substance-only effects (fur filters, noise and grunge textures, some
   blend modes) can't be rebuilt as separate layers. report.txt lists what couldn't be
   converted exactly. Keep your original .spp.
 
@@ -54,8 +54,13 @@ TIPS
   - Want shape keys? In the plugin choose Mesh: "My own model file" and give your FBX.
     Or open your FBX in PawPaint first and choose "The project open now".
   - Texture sets that don't match a material by name can be matched by hand in the panel.
+  - Everything looks shiny? The project then has Substance's default roughness. Tick
+    "Matte look (no shine)" in the plugin before you click Import: one layer on top,
+    hide it to get Substance's values back.
   - Don't want the height (bumps) from Substance? Untick "Height (bumps)" in the plugin
     before you click Import.
+  - UDIM projects (several UV tiles): every tile is converted. Importing them needs
+    PawPaint 1.29 or newer; an older PawPaint only gets UV tile 1001.
   - Big projects take a while: a material with over a hundred layers at 4096 can need
     several minutes for "fitting masks". The window shows how far it is. If you close the
     converter early, the materials that were finished can still be imported.

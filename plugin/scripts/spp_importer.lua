@@ -13,7 +13,7 @@
 --
 -- Unofficial community tool, not made or supported by PawWorks or Adobe.
 
-local IMPORTER_VERSION = "0.7.4"
+local IMPORTER_VERSION = "0.8.0"
 local PENDING_FILE = "scripts/spp_importer_pending.json"
 
 local MESH_SPP, MESH_OWN, MESH_OPEN = 1, 2, 3
@@ -37,13 +37,17 @@ local CAN = {
     ids = has(pp.layers, "indexOf"),           -- the import says which layers it made
     values = has(pp.fill, "setValue"),         -- a value for emission and custom channels
     dialog = type(pp.dialog) == "table" and has(pp.dialog, "selectFolder") and has(pp.dialog, "openFile"),
+    -- UV tiles (UDIM, PawPaint 1.29): a painted layer takes one image per tile, and a mask can be
+    -- pinned to one tile. Without it only UV tile 1001 is imported, as before.
+    udim = has(pp.mesh, "udimTiles") and has(pp.mask, "setProjection") and has(pp.mask, "list"),
 }
 local SIZE_AUTO, SIZE_CONVERTED = 1, 2
 local SIZE_OPTIONS = { "Auto (fit graphics card)", "As converted", "2048", "1024", "512" }
 local SIZE_VALUES = { [3] = 2048, [4] = 1024, [5] = 512 }
 local MIN_AUTO_SIZE = 1024   -- Auto doesn't go below this by itself
 -- kinds for channels a conversion may use beyond the built-in ones
-local EXTRA_CHANNEL_KINDS = {opacity = "scalar", specular = "color", glossiness = "scalar", displacement = "signed"}
+local EXTRA_CHANNEL_KINDS = {opacity = "scalar", specular = "color", glossiness = "scalar", displacement = "signed",
+                             ao = "scalar"}
 
 local state = {
     folder = "",
@@ -54,6 +58,7 @@ local state = {
     layers = true,
     baked = true,
     height = true,         -- false: nothing that is imported changes the height (bumps)
+    matte = false,         -- true: a layer on top that takes the shine away (roughness 1, no metal)
     force = false,
     status = "Convert a .spp with SppToPawPaint, then click Import.",
     busy = false,
@@ -114,12 +119,53 @@ local function nonNull(v)
     return v
 end
 
--- Loose name match: case, spaces, underscores, dashes and ".001" suffixes ignored.
-local function norm(s)
+-- Loose name match: case, spaces and punctuation ignored, and with `noSuffix`
+-- Blender's ".001" endings too. Letters outside A-Z (Japanese, accents) are
+-- several bytes each and are all kept: taken for punctuation, every Japanese
+-- material name came out empty and so all of them 'matched' each other.
+local function norm(s, noSuffix)
     s = tostring(s or ""):lower()
-    s = s:gsub("%.%d+$", "")
-    s = s:gsub("[^%w]", "")
+    if noSuffix then s = s:gsub("%.%d+$", "") end
+    s = s:gsub("[\1-\47\58-\64\91-\96\123-\127]", "")     -- ASCII that is no letter or digit
     return s
+end
+
+-- Pairs names up in rounds, the strictest comparison first: the exact name,
+-- then a loose one, then a loose one without ".001". In the loose rounds a name
+-- only counts when it is the only one of its kind on both sides, so
+-- 'Material.001' never takes the textures of 'Material.002'.
+-- left, right: lists of {key, name, ...}. Returns {left key = right key}.
+local function matchNames(left, right)
+    local pairsOut, usedL, usedR = {}, {}, {}
+    local rounds = {
+        function(s) return tostring(s or "") end,
+        function(s) return norm(s, false) end,
+        function(s) return norm(s, true) end,
+    }
+    for n, key in ipairs(rounds) do
+        local function count(list, used)
+            local c = {}
+            for _, e in ipairs(list) do
+                local k = key(e.name)
+                if not used[e.key] and k ~= "" then c[k] = (c[k] or 0) + 1 end
+            end
+            return c
+        end
+        local cl, cr = count(left, usedL), count(right, usedR)
+        for _, l in ipairs(left) do
+            local k = key(l.name)
+            if not usedL[l.key] and k ~= "" and (n == 1 or (cl[k] == 1 and cr[k] == 1)) then
+                for _, r in ipairs(right) do
+                    if not usedR[r.key] and key(r.name) == k then
+                        pairsOut[l.key] = r.key
+                        usedL[l.key], usedR[r.key] = true, true
+                        break
+                    end
+                end
+            end
+        end
+    end
+    return pairsOut
 end
 
 -- -- latest conversion handoff -------------------------------------------------
@@ -168,6 +214,7 @@ local function buildSpec(dir, manifest, level)
     local spec, meta = {}, {}
     local newIndex = {}
     local hiddenAt, leftHidden = {}, 0
+    local noTile = manifest.tilesLeftOut or {}     -- UV tiles this model's material doesn't have
     for i, l in ipairs(nonNull(manifest.layers) or {}) do
         -- hidden itself, or inside a hidden folder (folders come before their layers)
         local up = nonNull(l.parent)
@@ -224,29 +271,81 @@ local function buildSpec(dir, manifest, level)
                 end
                 if next(s.channels) == nil then s.channels = nil end
             end
+            -- The model has UVs on further tiles, the texture set doesn't: Substance
+            -- shows the same picture there. Fills and masks repeat by themselves,
+            -- painted layers take the picture once per tile.
+            if manifest.repeatOn and nonNull(l.type) == "Paint" and s.channels then
+                s.tiles = {}
+                for _, n in ipairs(manifest.repeatOn) do s.tiles[n] = s.channels end
+            end
+            -- UV tiles: a painted layer's images for the tiles other than 1001
+            local tiles = CAN.udim and nonNull(l.tiles) or nil
+            if type(tiles) == "table" then
+                s.tiles = {}
+                for number, maps in pairs(tiles) do
+                    local n = tonumber(number)
+                    maps = nonNull(maps)
+                    if n and type(maps) == "table" and not noTile[n] then
+                        local t = {}
+                        for id, p in pairs(maps) do
+                            p = nonNull(p)
+                            if type(p) == "string" and (state.height or not HEIGHT_CHANNELS[id]) then
+                                t[id] = join(dir, p)
+                            end
+                        end
+                        if next(t) ~= nil then s.tiles[n] = t end
+                    end
+                end
+                if next(s.tiles) == nil then s.tiles = nil end
+            end
+            -- A mask made for one UV tile names it (tile, u, v). PawPaint repeats an
+            -- image mask on every tile, so each of these is pinned to its tile once
+            -- the layer exists (finishLayer). A PawPaint without UV tiles only has
+            -- tile 1001: it gets that tile's mask, and a layer that has masks for
+            -- other tiles only doesn't show on 1001, so it is hidden.
+            local pins, tileMasks, kept = {}, 0, 0
             local masks = nonNull(l.masks)
             if type(masks) == "table" then
                 s.masks = {}
                 for _, mk in ipairs(masks) do
                     mk = nonNull(mk)
                     if type(mk) == "table" and type(nonNull(mk.path)) == "string" then
-                        s.masks[#s.masks + 1] = {
-                            path = join(dir, mk.path), name = nonNull(mk.name),
-                            blendMode = nonNull(mk.blendMode), enabled = nonNull(mk.enabled),
-                            invert = nonNull(mk.invert),
-                        }
+                        local tile = tonumber(nonNull(mk.tile))
+                        if tile then tileMasks = tileMasks + 1 end
+                        if not tile or (CAN.udim and not noTile[tile]) or (not CAN.udim and tile == 1001) then
+                            s.masks[#s.masks + 1] = {
+                                path = join(dir, mk.path), name = nonNull(mk.name),
+                                blendMode = nonNull(mk.blendMode), enabled = nonNull(mk.enabled),
+                                invert = nonNull(mk.invert),
+                            }
+                            kept = kept + 1
+                            if tile and CAN.udim then
+                                pins[#s.masks] = { tile = tile, u = tonumber(nonNull(mk.u)) or 0,
+                                                   v = tonumber(nonNull(mk.v)) or 0, name = nonNull(mk.name) }
+                            end
+                        end
                     end
                 end
                 if #s.masks == 0 then s.masks = nil end
             end
+            if tileMasks > 0 and kept == 0 then s.visible = false end
             spec[#spec + 1] = s
             newIndex[i] = #spec
             local info = { name = name, type = s.type, fill = nonNull(spp.fill),
                            disabled = nonNull(spp.disabledChannels), solid = solid,
-                           only = nonNull(spp.onlyChannels), maps = nonNull(spp.mapChannels) }
+                           only = nonNull(spp.onlyChannels), maps = nonNull(spp.mapChannels),
+                           pins = next(pins) ~= nil and pins or nil, masks = s.masks and #s.masks or 0 }
             meta[tag] = info
             meta[#spec] = info
         end
+    end
+    -- 'Matte look': one more layer on top, so hiding it brings Substance's shine back
+    if state.matte and #spec > 0 then
+        local tag, name = "#sppmatte", "Matte look (hide for Substance's shine)"
+        spec[#spec + 1] = { type = "Fill", name = CAN.ids and name or (name .. " " .. tag), channelOverrides = {} }
+        meta[tag] = { name = name, type = "Fill", masks = 0,
+                      fill = { roughness = { value = 1 }, metallic = { value = 0 } } }
+        meta[#spec] = meta[tag]
     end
     return spec, meta, leftHidden
 end
@@ -323,7 +422,33 @@ local function applySolid(i, solid)
     end
 end
 
+-- Pin each per-tile mask to its UV tile: { extendPastBounds = false } keeps an
+-- image mask to one tile and uvOffset { u, -v } moves it to tile (u, v). The
+-- masks are in the order of the import (top first); if PawPaint's list is not
+-- the list that was sent, they are found by name instead.
+local function pinMasks(i, info)
+    local list = pp.mask.list(i)
+    if type(list) ~= "table" then return 0 end
+    local byName = {}
+    for _, m in ipairs(list) do
+        if m.name ~= nil then byName[tostring(m.name)] = m end
+    end
+    local sameList = #list == info.masks
+    local done = 0
+    for k, pin in pairs(info.pins) do
+        local m = sameList and list[k] or (pin.name and byName[tostring(pin.name)]) or nil
+        if m and m.id ~= nil and pp.mask.setProjection(i, m.id,
+                { extendPastBounds = false, uvOffset = { pin.u, -pin.v } }) ~= false then
+            done = done + 1
+        else
+            log(string.format("could not pin the mask of UV tile %s on '%s'", tostring(pin.tile), tostring(info.name)))
+        end
+    end
+    return done
+end
+
 local function finishLayer(i, info)
+    if info.pins and CAN.udim then pinMasks(i, info) end
     local isFill = pp.layers.type(i) == "Fill"
     if isFill and (info.fill or info.maps or not state.height) then
         applyFill(i, info.fill, info.maps)
@@ -419,9 +544,19 @@ local function importMaterials(ctx, done)
     -- A layer naming a channel PawPaint doesn't have makes it refuse the whole
     -- texture set, so add any undeclared channel, or drop it from that layer.
     for _, L in ipairs(nonNull(manifest.layers) or {}) do
+        local named = {}
         for _, key in ipairs({"channels", "channelOverrides"}) do
             local t = nonNull(L[key])
-            if type(t) == "table" then
+            if type(t) == "table" then named[#named + 1] = t end
+        end
+        local perTile = nonNull(L.tiles)       -- UV tiles: a channel named only there must exist too
+        if type(perTile) == "table" then
+            for _, maps in pairs(perTile) do
+                if type(nonNull(maps)) == "table" then named[#named + 1] = maps end
+            end
+        end
+        for _, t in ipairs(named) do
+            do
                 for cid in pairs(t) do
                     if not have[cid] then
                         local kind = EXTRA_CHANNEL_KINDS[cid] or "scalar"
@@ -437,6 +572,45 @@ local function importMaterials(ctx, done)
                 end
             end
         end
+    end
+    -- A texture set with UV tiles (UDIM)
+    local udim = nonNull(manifest.udim)
+    if type(udim) == "table" and type(nonNull(udim.tiles)) == "table" and #udim.tiles > 0 then
+        if not CAN.udim then
+            ctx.notes[#ctx.notes + 1] = string.format(
+                "'%s' has %d UV tiles (UDIM). This PawPaint version can't import them, so only UV tile 1001 "
+                .. "was imported. Update PawPaint to 1.29 or newer and import again for every tile.",
+                job.entry.name, #udim.tiles)
+        else
+            -- the tiles the material has in this model (its own file may differ from the .spp's)
+            local have, missing = {}, {}
+            for _, n in ipairs(pp.mesh.udimTiles(job.index) or {}) do have[tonumber(n) or n] = true end
+            for _, t in ipairs(udim.tiles) do
+                local n = tonumber(nonNull(t.tile))
+                if n and not have[n] then
+                    missing[#missing + 1] = string.format("%d", n)
+                    -- PawPaint refuses a tile the material doesn't use: buildSpec leaves these out
+                    manifest.tilesLeftOut = manifest.tilesLeftOut or {}
+                    manifest.tilesLeftOut[n] = true
+                end
+            end
+            if #missing > 0 then
+                ctx.notes[#ctx.notes + 1] = string.format(
+                    "'%s': this model's material has no UV tile %s, so what Substance had there is not shown.",
+                    job.entry.name, table.concat(missing, ", "))
+            end
+        end
+    end
+    -- No UV tiles in the texture set, but the open model has some (parts parked
+    -- one tile aside): see buildSpec.
+    manifest.repeatOn = nil
+    if CAN.udim and not (type(udim) == "table" and type(nonNull(udim.tiles)) == "table" and #udim.tiles > 0) then
+        local extra = {}
+        for _, n in ipairs(pp.mesh.udimTiles(job.index) or {}) do
+            n = tonumber(n)
+            if n and n > 1001 then extra[#extra + 1] = n end
+        end
+        if #extra > 0 then manifest.repeatOn = extra end
     end
     pp.layers.setActiveMaterial(job.index)
     -- This material's own size, in a project this import made (PawPaint 1.28+).
@@ -574,27 +748,27 @@ end
 -- be lowered, reopen = function(size, onOpen) }.
 local function runImport(info, folder, fresh, sizing)
     local entries = nonNull(info.materials) or {}
-    local byNorm = {}
-    for _, e in ipairs(entries) do byNorm[norm(e.name)] = e end
-    -- A texture set renamed in Substance has another name than its material in
-    -- the mesh; the converter says the mesh's own name too (meshMaterial), which
-    -- is the one a model file of your own has.
-    local byMeshName = {}
-    for _, e in ipairs(entries) do
-        local own = nonNull(e.meshMaterial)
-        if own and byMeshName[norm(own)] == nil then byMeshName[norm(own)] = e end
-    end
     local queue, used, unmatched = {}, {}, {}
     local usedIndex = {}
     local n = pp.mesh.materialCount()
-    for _, lookup in ipairs({ byNorm, byMeshName }) do       -- by the texture set's name first
+    -- First by the texture set's name, then by the material's name in the mesh
+    -- itself (meshMaterial): a texture set renamed in Substance has another name
+    -- than its material, and a model file of your own has the material's.
+    for _, nameOf in ipairs({ function(e) return e.name end, function(e) return nonNull(e.meshMaterial) end }) do
+        local mats, sets = {}, {}
         for i = 0, n - 1 do
-            local e = lookup[norm(pp.mesh.materialName(i))]
-            if e and not used[e] and not usedIndex[i] then
-                queue[#queue + 1] = { index = i, entry = e }
-                used[e] = true
-                usedIndex[i] = true
-            end
+            if not usedIndex[i] then mats[#mats + 1] = { key = i, name = pp.mesh.materialName(i) } end
+        end
+        for _, e in ipairs(entries) do
+            -- A texture set no part of the .spp's own model uses ('Body.002' left
+            -- over next to 'Body') must not take another set's material.
+            local unused = state.meshSource == MESH_SPP and nonNull(e.inMesh) == false
+            if not used[e] and not unused and nameOf(e) then sets[#sets + 1] = { key = e, name = nameOf(e) } end
+        end
+        for i, e in pairs(matchNames(mats, sets)) do
+            queue[#queue + 1] = { index = i, entry = e }
+            used[e] = true
+            usedIndex[i] = true
         end
     end
     table.sort(queue, function(a, b) return a.index < b.index end)
@@ -692,6 +866,16 @@ local function runImport(info, folder, fresh, sizing)
                     msg = string.format("Done, at %d x %d. Use File > Save As to keep it.", sizing.size, sizing.size)
                 end
             end
+            local shiny = {}
+            for _, q in ipairs(queue) do
+                if nonNull(q.entry.defaultRoughness) == true then shiny[#shiny + 1] = tostring(q.entry.name) end
+            end
+            if #shiny > 0 and not state.matte then
+                ctx.notes[#ctx.notes + 1] = string.format(
+                    "Looks shiny? In Substance %s has the default roughness of 0.3, and PawPaint shows it. "
+                    .. "Tick 'Matte look' and import again, or put a fill layer with roughness 1 on top.",
+                    table.concat(shiny, ", "))
+            end
             for _, line in ipairs(ctx.notes) do
                 log(line)
                 msg = msg .. " " .. line
@@ -712,7 +896,9 @@ local function runImport(info, folder, fresh, sizing)
     -- let the user match the rest by hand
     local options, idxOf = { "(skip)" }, {}
     for i = 0, n - 1 do
-        options[#options + 1] = tostring(pp.mesh.materialName(i))
+        -- (a material that already has a texture set is marked, not left out:
+        -- its layers would go on top)
+        options[#options + 1] = tostring(pp.mesh.materialName(i)) .. (usedIndex[i] and " (already matched)" or "")
         idxOf[#options] = i
     end
     local choices = {}
@@ -722,7 +908,7 @@ local function runImport(info, folder, fresh, sizing)
         continue = function()
             for k, e in ipairs(unmatched) do
                 local i = idxOf[choices[k]]
-                if i then queue[#queue + 1] = { index = i, entry = e } end
+                if i then usedIndex[i] = true; queue[#queue + 1] = { index = i, entry = e } end
             end
             state.mapping = nil
             go()
@@ -873,6 +1059,8 @@ buildPanel = function()
                   onChange = function(on) state.baked = on end }
     w[#w + 1] = { type = "checkbox", label = "Height (bumps)", value = state.height,
                   onChange = function(on) state.height = on end }
+    w[#w + 1] = { type = "checkbox", label = "Matte look (no shine)", value = state.matte,
+                  onChange = function(on) state.matte = on end }
     if state.meshSource ~= MESH_OPEN then
         w[#w + 1] = { type = "checkbox", label = "Discard unsaved changes", value = state.force,
                       onChange = function(on) state.force = on end }
@@ -910,17 +1098,22 @@ end)
 log("Substance Importer " .. IMPORTER_VERSION .. " loaded - see Plugins > Substance Importer")
 
 -- Scripting entry point (batch imports, automated tests):
---   SppImporter.import("C:/path/Model (PawPaint import)", discardUnsaved [, size [, height]])
+--   SppImporter.import("C:/path/Model (PawPaint import)", discardUnsaved [, size [, height [, mesh [, matte]]]])
 -- Same as filling in the panel and clicking Import. Only discards unsaved
 -- changes when `discardUnsaved` is true. size: "auto", "converted", 2048,
 -- 1024 or 512 (the panel's Size option; left as it is when not given).
 -- height: false imports without any height, true with (the Height option).
+-- mesh: the path of your own model file, or "open" for the project open now.
+-- matte: true for the 'Matte look' option.
 SppImporter = {
     version = IMPORTER_VERSION,
-    import = function(folder, discardUnsaved, size, height)
+    import = function(folder, discardUnsaved, size, height, mesh, matte)
         state.folder = folder
         state.force = discardUnsaved and true or false
         if height ~= nil then state.height = height and true or false end
+        if matte ~= nil then state.matte = matte and true or false end
+        if mesh == "open" then state.meshSource = MESH_OPEN
+        elseif type(mesh) == "string" then state.meshSource, state.mesh = MESH_OWN, mesh end
         if size == "auto" then state.size = SIZE_AUTO
         elseif size == "converted" then state.size = SIZE_CONVERTED
         elseif size ~= nil then

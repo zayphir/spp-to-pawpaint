@@ -81,6 +81,20 @@ def _mat(m16):
 
 
 
+def duplicate_matrices(obj):
+    """Symmetry copies of a stroke or pick: [None (the original), matrix, ...].
+    Mirror symmetry stores one copy; for a count above one (radial symmetry)
+    the matrix is one step, taken again for each further copy."""
+    mats = [None]
+    count = int(obj.get("duplicateCount", 0) or 0)
+    if count >= 1:
+        m = acc = _mat(obj["duplicateMatrix"])
+        for _ in range(min(count, 64)):
+            mats.append(acc)
+            acc = acc @ m
+    return mats
+
+
 def wrap_reach(geo, hit_tris, segs, allowed=None):
     """Bool per triangle: what the stamps of `segs` can reach by wrapping over
     the surface from the triangles the cursor hit (`hit_tris`)."""
@@ -361,9 +375,7 @@ class ScreenStrokePainter:
             if len(keep) > MAX_POINTS_PER_STROKE and not self.lossless:
                 keep = keep[np.linspace(0, len(keep) - 1, MAX_POINTS_PER_STROKE).astype(int)]
             ndc, scale = ndc[keep], scale[keep]
-            mats = [None]
-            if s.get("duplicateCount", 0) >= 1:
-                mats.append(_mat(s["duplicateMatrix"]))
+            mats = duplicate_matrices(s)
             for dm in mats:
                 p, w, valid, ti = self._hits(pv, inv_pv, P, ndc, allowed, dm)
                 dens = local_density(self.geo, ti, density) if space == 2 else density

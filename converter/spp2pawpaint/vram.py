@@ -57,10 +57,18 @@ def need_mb(manifest, res, file_res=None):
             kinds[c["id"]] = c.get("kind") or "scalar"
     total = 0.0
     for layer in manifest.get("layers") or []:
-        total += len(layer.get("masks") or []) * (MASK_MB * s + IMAGE_MB * f)
+        for mask in layer.get("masks") or []:
+            # a mask that names its file's size (the small white 'whole tile' mask of a UDIM set)
+            own = mask.get("size") if isinstance(mask, dict) else None
+            total += MASK_MB * s + IMAGE_MB * (min(s, _area(own)) if own else f)
         channels = layer.get("channels") or {}
         if layer.get("type") == "Paint":
-            total += sum(PAINT_MB.get(kinds.get(cid, "scalar"), 32.0) for cid in channels) * s
+            # a UDIM set: every tile's image counts like tile 1001's (measured in PawPaint 1.29,
+            # also for a small image file: a painted channel is kept at the project's size)
+            painted = list(channels)
+            for tile in (layer.get("tiles") or {}).values():
+                painted.extend(tile or {})
+            total += sum(PAINT_MB.get(kinds.get(cid, "scalar"), 32.0) for cid in painted) * s
         elif layer.get("type") == "Fill":
             total += len(channels) * IMAGE_MB * f
     return total
@@ -87,7 +95,13 @@ def guess_mb(material, res):
     """need_mb before the texture set is converted: every layer with a mask,
     plus the layers the converter adds."""
     layers, _ = count_layers(material)
-    return (layers * (MASK_MB + IMAGE_MB) * GUESS_FACTOR + EXTRA_LAYERS_MB) * _area(res)
+    tiles = 1
+    if material.get("useUVTiles"):
+        # a UDIM set: the result and detail fix are one image per tile, and a layer may need a mask per tile
+        from .sppfile import is_udim, uv_tiles
+        if is_udim(material):
+            tiles = len(uv_tiles(material))
+    return (layers * (MASK_MB + IMAGE_MB) * GUESS_FACTOR + EXTRA_LAYERS_MB) * _area(res) * tiles
 
 
 # -- this PC ----------------------------------------------------------------

@@ -18,6 +18,7 @@ PawPaint itself requires OpenGL 4.5, so its users have a capable GPU. If no
 context can be created, the converter falls back to the CPU path.
 """
 
+import contextlib
 import math
 import sys
 
@@ -88,14 +89,59 @@ def pick_context(create, ways):
     return None, tried
 
 
+_X = {}
+
+
+def survive_x_errors():
+    """Linux: an X error no longer ends the program. The X library's own way
+    is to print it ("X Error of failed request: BadWindow (invalid Window
+    parameter)") and exit, and no try/except catches that. Must run before
+    the converter's window is made: Tk then passes the errors it doesn't know
+    on to this handler, and deals with its own harmless ones itself."""
+    if _X or not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+        lib = ctypes.CDLL("libX11.so.6")
+        kind = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _X["handler"] = kind(lambda display, event: 0)      # kept: X calls it later
+        _X["set"] = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(("XSetErrorHandler", lib))
+        _X["set"](ctypes.cast(_X["handler"], ctypes.c_void_p))
+    except Exception:       # no X library: no X errors either
+        _X.setdefault("handler", None)
+
+
+@contextlib.contextmanager
+def x_errors_kept():
+    """Puts the X error handler back afterwards. Making an OpenGL context
+    through GLX swaps it (one per program, whatever the thread) and leaves X's
+    own at the end, which exits at the next error, also at the harmless ones
+    Tk used to swallow: the window vanished with 'BadWindow' (measured)."""
+    put = _X.get("set")
+    if put is None:
+        yield
+        return
+    before = put(None)
+    put(before)
+    try:
+        yield
+    finally:
+        put(before)
+
+
 def context():
+    survive_x_errors()
     if not getattr(_TLS, "tried", False):
         _TLS.tried = True
         _TLS.ctx, _TLS.error, _TLS.routes = None, None, []
         try:
             import moderngl
-            _TLS.ctx, _TLS.routes = pick_context(
-                lambda **kw: moderngl.create_standalone_context(require=430, **kw), routes())
+
+            def create(**kw):
+                with x_errors_kept():
+                    return moderngl.create_standalone_context(require=430, **kw)
+            with x_errors_kept():
+                _TLS.ctx, _TLS.routes = pick_context(create, routes())
             if _TLS.ctx is None:
                 _TLS.error = next((err for _, _, err in _TLS.routes if err), None)
         except Exception as e:  # moderngl itself is missing or broken
@@ -416,9 +462,7 @@ class GPUStrokePainter:
             if keep[-1] != len(ndc) - 1:
                 keep = np.r_[keep, len(ndc) - 1]
             ndc, scale = ndc[keep], scale[keep]
-            mats = [None]
-            if s.get("duplicateCount", 0) >= 1:
-                mats.append(S2._mat(s["duplicateMatrix"]))
+            mats = S2.duplicate_matrices(s)
             for dm in mats:
                 p, w, valid, ti = self._hits(pv, ndc, allowed, dm)
                 dens = S2.local_density(self.geo, ti, density) if space == 2 else density

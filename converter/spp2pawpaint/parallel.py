@@ -21,7 +21,8 @@ import numpy as np
 # worker-process globals
 _W = {}
 
-GEO_KEYS = ("enabledGeometryMask", "geometryMaskType", "enabledMeshList", "enabledMeshDefault")
+GEO_KEYS = ("enabledGeometryMask", "geometryMaskType", "enabledMeshList", "enabledMeshDefault",
+            "enabledUVTileDefault", "enabledUVTileList")
 
 
 def default_workers():
@@ -71,14 +72,14 @@ def _init(path):
     _W.update(proj=proj, geo=Geometry(proj.scene), builders={}, baked_cache={})
 
 
-def _baked(baked_urls, usage, res):
-    key = (baked_urls.get(usage), res)
+def _baked(baked_urls, usage, res, tile=None):
+    key = (baked_urls.get(usage), res, tile)
     cache = _W["baked_cache"]
     if key not in cache:
         img = None
         url = baked_urls.get(usage)
         if url:
-            raw = _W["proj"].resource_image(url)
+            raw = _W["proj"].resource_image(url) if tile is None else _W["proj"].resource_image(url, tile)
             if raw is not None:
                 from PIL import Image
                 chans = []
@@ -92,20 +93,26 @@ def _baked(baked_urls, usage, res):
     return cache[key]
 
 
-def _builder(mat, res, baked_urls, lossless=False, engine="cpu"):
-    b = _W["builders"].get((mat, res, lossless, engine))
+def _builder(mat, res, baked_urls, lossless=False, engine="cpu", tile=None):
+    key = (mat, res, lossless, engine) if tile is None else (mat, res, lossless, engine, tuple(tile))
+    b = _W["builders"].get(key)
     if b is None:
         from .masks import MaskBuilder
         msgs = []
-        b = MaskBuilder(_W["geo"], mat, res, msgs.append)
+        b = (MaskBuilder(_W["geo"], mat, res, msgs.append) if tile is None
+             else MaskBuilder(_W["geo"], mat, res, msgs.append, tile=tuple(tile)))
         b.lossless = lossless
         if engine == "gpu":
             from . import gpu
             b.engine = "gpu" if gpu.available()[0] else "cpu"
-        b.baked_map = lambda usage, r=res, u=baked_urls: _baked(u, usage, r)
-        b.resource_image = _W["proj"].resource_image
+        if tile is None:
+            b.baked_map = lambda usage, r=res, u=baked_urls: _baked(u, usage, r)
+            b.resource_image = _W["proj"].resource_image
+        else:       # one tile of a UDIM set: images that come one per tile are this tile's
+            b.baked_map = lambda usage, r=res, u=baked_urls, t=tuple(tile): _baked(u, usage, r, t)
+            b.resource_image = lambda url, t=tuple(tile): _W["proj"].resource_image(url, t)
         b._msgs = msgs
-        _W["builders"][(mat, res, lossless, engine)] = b
+        _W["builders"][key] = b
     return b
 
 
@@ -123,8 +130,8 @@ def _timed_task(payload):
 
 
 def _mask(payload):
-    mat, res, baked_urls, ancestors, layer, lossless, engine = pickle.loads(payload)
-    b = _builder(mat, res, baked_urls, lossless, engine)
+    mat, res, baked_urls, ancestors, layer, lossless, engine, tile = pickle.loads(payload)
+    b = _builder(mat, res, baked_urls, lossless, engine, tile)
     b._msgs.clear()
     for a in ancestors:
         b.enter(a)
@@ -155,14 +162,15 @@ class MaskPool:
         self.ex = cf.ProcessPoolExecutor(max_workers=self.workers, mp_context=ctx,
                                          initializer=_init, initargs=(self.path,))
 
-    def submit(self, key, mat, res, baked_urls, ancestors, layer, lossless=False, engine="cpu"):
-        key = (mat, res, lossless, engine, key)
+    def submit(self, key, mat, res, baked_urls, ancestors, layer, lossless=False, engine="cpu", tile=None):
+        """`tile` (u, v) is for one UV tile of a UDIM texture set (see udim.py)."""
+        key = (mat, res, lossless, engine, key) if tile is None else (mat, res, lossless, engine, key, tuple(tile))
         if key in self.futures:
             return key
         if self.ex is None:
             self._start()
         payload = pickle.dumps((mat, res, dict(baked_urls), [geo_spec(a) for a in ancestors], layer, lossless,
-                                engine), protocol=pickle.HIGHEST_PROTOCOL)
+                                engine, None if tile is None else tuple(tile)), protocol=pickle.HIGHEST_PROTOCOL)
         self.futures[key] = self.ex.submit(_timed_task, payload)
         return key
 
@@ -172,6 +180,12 @@ class MaskPool:
             return None
         m, msgs, self.last_seconds, self.last_worker = f.result()
         return (None if m is None else m.astype(np.float32)), msgs
+
+    def pause(self):
+        """Stop the workers but keep the results that are in (submit starts them again)."""
+        ex, self.ex = self.ex, None
+        if ex is not None:
+            ex.shutdown(wait=True, cancel_futures=True)
 
     def release(self):
         """Stop the workers and drop their results once a texture set's masks

@@ -1,3 +1,3 @@
 """Convert Substance 3D Painter .spp projects into PawPaint layer bundles."""
 
-__version__ = "0.7.4"
+__version__ = "0.8.0"

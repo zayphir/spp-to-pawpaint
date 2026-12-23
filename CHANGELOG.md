@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.8.0 – 2026-12-22
+A full review of the converter and the plugin against Substance itself, and UDIM projects. Convert your projects again, and let the converter update the plugin.
+
+### Fixed
+- **A material came in blank when the project had a leftover texture set with nearly the same name** (`Body` next to an unused, greyed-out `Body.002`). A texture set no part of the model uses no longer takes another one's place.
+- **Parts of the model stayed blank** when their UVs lie outside the first tile (mirrored parts are often parked one tile aside). Substance repeats the texture there, PawPaint makes extra UV tiles. The converted model now has those UVs moved back; on your own model file the painted layers are repeated on the extra tiles.
+- **A small copy of the whole UV layout could show up on the body.** A generator or an anchor point that is scaled or projected in Substance is now put where Substance puts it, and a layer that is wrong in one large area is corrected against Substance's result instead of only being covered by the Detail fix.
+- **Linux: "X Error ... BadWindow (invalid Window parameter)"** closed the converter right after it opened.
+- Moved, scaled or rotated fills in projects last saved by an older Substance were read as if they were not.
+- **Materials got each other's textures, or none.** Material names in Japanese, Korean or any other non-Latin script all looked the same to the plugin, and so did `Material.001` and `Material.002`. Names are now compared exactly first, and a loose match is only used when there is no doubt.
+- **Areas nothing is painted on were shiny like a mirror** in PawPaint, because roughness came in as 0 there. They now get Substance's default (0.3).
+- **Soft glows had hard edges** in the editable layers. Emission now fades like in Substance.
+- **Levels** with a gamma other than 1 went the wrong way (darker instead of brighter), and worked on the wrong values for colours and heights.
+- **Rotated image fills** were hardly rotated at all.
+- **Pictures with a colour profile** (most files saved by Photoshop), and pictures Substance stores uncompressed, could not be read. The layer came in without them.
+- **Mesh maps baked just before saving** in Substance 12.2 were not found, so generators and baked maps were missing.
+- **Generators** used 8-bit baked maps wrongly and ignored their own balance, contrast and invert settings. Ambient occlusion was upside down.
+- **A blend layer above hidden layers** (typical for "pick one" options) came in black or with the wrong blending. Folders that are not set to Passthrough are no longer treated as if they were.
+- **"Full detail (lossless)" for the CPU did nothing.** It works now.
+- **When memory ran out, layers and brush strokes went missing** with only a small note. The converter now frees memory and tries again, and says so clearly if a layer still can't be made.
+- Texture sets that aren't square (1024 x 2048) keep the detail of their longer side. Closed paths are closed. With the Substance exporter, layers in hidden folders no longer show up.
+
+### New
+- **AO, user channels and other extra channels come along**, as custom PawPaint channels with their own names and exact values. User channels are where many avatars keep their shader masks.
+- **Adjustment layers:** a layer or folder set to Passthrough with a filter ("HSL to easily change color") shows its recolour. These came in empty.
+- **Filters:** HSL Perceptive, Contrast/Luminosity, Gradient, Invert and Bevel are reproduced, and effect fills inside a layer keep their blend mode and opacity.
+- **Anchor points, colour selection, compare mask and instanced layers** are reproduced.
+- **3D projections** (planar, warp, tri-planar, spherical, cylindrical) work for fill layers too, not only in masks: decals, tattoos and logos land where they belong.
+- All of Substance's simple blend modes in masks.
+- A layer made only of textures that can't be rebuilt takes its picture from Substance's result and stays a layer with its mask, instead of coming in empty.
+- **New option in the plugin: Matte look (no shine).** Many projects never set a roughness, so everything has Substance's default of 0.3, which looks shiny in PawPaint. The option puts one layer on top that takes the shine away; hide or delete it to get Substance's values back. The plugin tells you when a project is like that.
+
+### UV tiles (UDIM)
+UDIM projects: every UV tile is converted, not only tile 1001. Both the converter and the PawPaint plugin change, and **PawPaint 1.29 or newer is needed** to import the tiles (an older PawPaint gets tile 1001 only, and the plugin says so).
+- **A texture set with several UV tiles is converted tile by tile and comes in as one layer stack.** Painted layers, the Detail fix and the Substance Result get one image per tile. A fill layer keeps its one colour or value; where its mask differs between tiles it gets one mask per tile, pinned to that tile by the plugin. A layer limited to some tiles in Substance (its geometry mask) shows on those tiles only.
+- A fill whose colour or texture has to be taken from Substance's result separately on each tile becomes a painted layer, with a note in `report.txt`. So does a layer that would need more than the 16 masks a PawPaint layer can have.
+- Brush strokes and polygon fills land on the tile they were made on, in the 3D view and in the 2D view, also where a stroke crosses from one tile to the next (checked against strokes painted in Substance on a test project).
+- The video memory estimates count the tiles (in PawPaint every tile of a painted layer takes as much as a layer of its own), so `Auto` picks a size that fits.
+- A tile with its own size in Substance is converted at its texture set's size.
+- Baked mesh maps of a texture set with UV tiles are read (Substance stores one picture per tile): the `baked` folder holds them per tile (`normal.1002.png`), and the Baked Normal layer is one image per tile where the tiles differ.
+- A fill or mask picture that doesn't repeat, or is scaled or rotated, lies across the tiles the way Substance places it (in the model's whole UV space, not once per tile).
+- Not yet for texture sets with UV tiles: the layers of the optional Substance exporter (the layers are rebuilt from the project instead).
+- The warning "This is a UDIM project; only UV tile 1001 is converted for now" is gone; the report now says which texture sets have UV tiles and how many.
+
 ## 0.7.4 – 2026-12-02
 Fixes materials that came into PawPaint with no layers at all because their texture set had been renamed in Substance. Convert the project again with this version, and let the converter update the plugin (now 0.7.4).
 - **A texture set renamed in Substance was treated as not belonging to the model.** The converter matched texture sets to the model's materials by name. When a texture set is renamed in Substance, the model inside the `.spp` keeps the material's first name, so the two no longer matched: the report said "this texture set isn't used by any part of the model", its masks came out empty, and it was skipped at import. A whole body could go missing this way. Texture sets are now matched by the id Substance itself uses, and by name only where there is none.
