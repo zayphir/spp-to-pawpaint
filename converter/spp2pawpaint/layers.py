@@ -1211,9 +1211,12 @@ class MaterialConverter:
         the picture as shown)} of everything below it, for the channels where the
         layer is set to Passthrough and has a filter. Measured: such a layer shows
         its filter's result of what is below, through its mask, which is how
-        projects get recoloured ('HSL to easily change color')."""
-        if not any(a.get("__class") == "DataActionFilterLevels" or isinstance(a.get("procedural"), dict)
-                   and a.get("__class") != "DataActionFill" for a in actions):
+        projects get recoloured ('HSL to easily change color'). Only when one
+        of its filters can be rebuilt: a layer whose lighting effect had to be
+        skipped would be nothing but a solid copy of what is below, hiding the
+        layers people want to edit (GitHub issue 6)."""
+        if not any(is_point_filter(a) or a.get("__class") != "DataActionFill" and isinstance(a.get("procedural"), dict)
+                   and P.sbsar_name(a["procedural"]) == "blur" for a in actions):
             return {}
         bits = 0
         for e in L.get("perChannelBlending") or []:
@@ -1809,6 +1812,9 @@ class MaterialConverter:
                 spec = nd.get("spec")
                 if m is None or spec is None:
                     continue
+                op = (st.get("opacity") or {}).get(id(nd))
+                if op is not None:
+                    self._set_opacity(nd, op)
                 c = nd.get("content") or {}
                 tex = baked.get(id(nd))
                 if tex is not None:
@@ -1883,6 +1889,18 @@ class MaterialConverter:
             self._warn("texels the layers can't reproduce (procedural textures, filters, blend modes PawPaint "
                        "doesn't have) are in the 'Detail fix (from Substance)' layer: %s" % ", ".join(parts))
 
+    def _set_opacity(self, nd, op):
+        """Another opacity for a layer's base colour (refine.mixing_shares). The other channels keep theirs: single
+        values are mixed the same way in Substance and in PawPaint."""
+        from .refine import channel_op
+        spec, c = nd["spec"], nd.get("content") or {}
+        for cid in sorted(set().union(*(c.get(k) or {} for k in ("values", "maps", "channels"))) - {"albedo"}):
+            if cid not in (nd.get("chan") or {}) and cid not in (nd.get("disabled") or ()):
+                mode, was = channel_op(nd, cid)
+                nd.setdefault("chan", {})[cid] = (mode, was)
+                spec.setdefault("channelOverrides", {}).setdefault(cid, {"blendMode": mode, "opacity": was})
+        nd["op"] = spec["opacity"] = op
+
     def _check_picture(self, resid, st):
         """The fit works on the layers as one flat list. PawPaint composites a
         folder on its own first, which can give another picture where a blend
@@ -1898,13 +1916,13 @@ class MaterialConverter:
         bad = (self.coverage() > 0.5) & ((off > refine_tol(3)) | ((off > refine_tol(1)) & ~edge if edge is not None
                                                                   else off > refine_tol(1)))
         if resid is not None:
-            bad &= resid[..., 3] == 0
+            bad &= resid[..., 3] < 255
         n = int(bad.sum())
         if n <= 16:
             return resid
         if resid is None:
             resid = np.zeros((self.res, self.res, 4), np.uint8)
-        grown = (_dilate(bad.astype(np.uint8), 1) > 0) & (resid[..., 3] == 0)
+        grown = (_dilate(bad.astype(np.uint8), 1) > 0) & (resid[..., 3] < 255)
         resid[grown, :3] = self.cache_albedo[grown]
         resid[grown, 3] = 255
         st["fixed"] += n

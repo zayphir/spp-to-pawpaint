@@ -24,6 +24,22 @@ Measured facts (Substance 3D Painter 12.2, round 'shape' alpha):
       square one; predicted 43 x 87 and 61.4).
     - 0 Viewport: R = size in NDC units in the 3D view (the viewport is 2
       high); in the UV view it behaved like Texture.
+* Around the stamp's centre the brush is a disc along the surface, not a ball
+  (measured 2026-12-22 with 31 single dabs on shapes whose every texel has a
+  known place, tools/make_dab_project.py; largest error on
+  curved and flat shapes 0.01 on the graphics card, 0.03 on the CPU). Which one
+  depends on the brush's alignment (`stamp_rule`). With n = the mesh's smooth
+  normal under the cursor, z = height above / below the plane through the
+  centre and d = distance along that plane, both in units of R:
+    - 3 Tangent | Wrap (the default, nearly every stroke): f(d / (1 - 0.9 z^2)),
+      nothing beyond |z| = 1.
+    - 1 Tangent | Planar: f(d) (1 - |z|).   4 Camera: the same with n = towards
+      the camera.
+    - 2 UV: a circle in the texture, radius R x UV density; the surface plays no
+      part, so it also paints the neighbouring islands.
+  Backface culling (3, 1, 4) fades with the angle between n and the texel's own
+  smooth normal: smoothstep of the cosine over cos(culling angle) -+ 0.25. The
+  mesh's real (flat) faces, the camera and parts in between don't matter.
 
 So that long strokes stay fast, the stamps of a straight segment are
 integrated instead of summed one by one: -ln(transmittance) of a texel is
@@ -64,18 +80,30 @@ def edge_hardness(h, r_px):
     return float(min(h, max(0.0, 1.0 - 1.0 / r_px), 0.999))
 
 
+def _integrals(h, flows):
+    """G (flows, NP, NX) and g (flows, NX) of the stamps with these flows. The falloff is worked out once, and
+    only for x <= 0: a stamp is the same on both sides."""
+    x = np.linspace(-1.0, 0.0, (_NX - 1) // 2 * _FINE + 1)
+    f = falloff(np.hypot(np.linspace(0.0, 1.0, _NP)[:, None], x[None, :]), h)
+    f1 = falloff(np.linspace(0, 1, _NX), h)
+    G, g1 = np.empty((len(flows), _NP, _NX), np.float32), np.empty((len(flows), _NX), np.float32)
+    for i, w in enumerate(flows):
+        w = min(max(float(w), 0.0), 1.0)
+        g = np.minimum(-np.log(np.maximum(1.0 - w * f, 1e-12)), G_CAP)
+        cum = np.zeros(g.shape)
+        np.cumsum((g[:, 1:] + g[:, :-1]) * (0.5 * (x[1] - x[0])), axis=1, out=cum[:, 1:])
+        half = cum[:, ::_FINE]
+        G[i] = np.concatenate([half, 2.0 * half[:, -1:] - half[:, -2::-1]], 1)
+        g1[i] = np.minimum(-np.log(np.maximum(1.0 - w * f1, 1e-12)), G_CAP)
+    return G, g1
+
+
 class Table:
     """Cumulative stamp integral G(p, x) for p in [0, 1], x in [-1, 1]."""
 
     def __init__(self, flow, h):
         self.flow, self.h = flow, h
-        p = np.linspace(0.0, 1.0, _NP)
-        xf = np.linspace(-1.0, 1.0, (_NX - 1) * _FINE + 1)
-        g = stamp_logt(np.hypot(p[:, None], xf[None, :]), flow, h)
-        dx = xf[1] - xf[0]
-        cum = np.concatenate([np.zeros((_NP, 1)), np.cumsum((g[:, 1:] + g[:, :-1]) * 0.5 * dx, axis=1)], 1)
-        self.G = np.ascontiguousarray(cum[:, ::_FINE], np.float32)          # (NP, NX)
-        self.g = np.ascontiguousarray(stamp_logt(np.linspace(0, 1, _NX), flow, h), np.float32)
+        self.G, self.g = (x[0] for x in _integrals(h, [flow]))
 
     def G_at(self, p, x):
         fp = np.clip(np.asarray(p, np.float32), 0.0, 1.0) * (_NP - 1)
@@ -113,6 +141,113 @@ def segment_logt(tab, p, t, L, r, spacing):
     inv = 1.0 / (2.0 * max(float(spacing), 1e-3))
     pr = p / r
     return (tab.G_at(pr, t / r) - tab.G_at(pr, (t - L) / r)) * inv
+
+
+ALIGN_PLANAR, ALIGN_UV, ALIGN_WRAP, ALIGN_CAMERA = 1, 2, 3, 4
+WRAP_SQUEEZE = 0.9
+CULL_SOFT = 0.25
+
+
+def stamp_rule(brush):
+    """(alignment, cosine of the culling angle or None when culling is off)."""
+    a = int((brush or {}).get("alignment", ALIGN_WRAP) or ALIGN_WRAP)
+    if a not in (ALIGN_PLANAR, ALIGN_UV, ALIGN_WRAP, ALIGN_CAMERA):
+        a = ALIGN_WRAP
+    if not (brush or {}).get("cullingEnabled", True):
+        return a, None
+    return a, float(np.cos(np.clip(float((brush or {}).get("cullingAngle", 0.5)), 0.0, 1.0) * np.pi))
+
+
+def facing(cos, cos_cull):
+    """How much of a stamp a surface gets that is turned away from it (cos: between the two normals)."""
+    if cos_cull is None:
+        return np.ones_like(cos)
+    x = np.clip((cos - cos_cull) / (2 * CULL_SOFT) + 0.5, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def disc(d, z, align):
+    """(distance to look the falloff up at, factor on the stamp) at distance d
+    along the stamp's plane and height z, both in units of the radius."""
+    z = np.abs(z)
+    if align == ALIGN_WRAP:
+        return np.where(z < 1.0, d / np.maximum(1.0 - WRAP_SQUEEZE * z * z, 1.0 - WRAP_SQUEEZE), 2.0), np.ones_like(z)
+    return d, np.maximum(1.0 - z, 0.0)
+
+
+# A stamp of strength w (partly turned away) counts as one of flow x w. The
+# integrals are kept for these strengths and mixed in between; they lie close
+# together near 1, where -ln(1 - w) runs away.
+STRENGTHS = np.array([0.0, 0.15, 0.3, 0.42, 0.54, 0.64, 0.72, 0.79, 0.85, 0.89, 0.92, 0.945, 0.965, 0.98, 0.99, 1.0], np.float32)
+
+
+class Levels:
+    """The stamp integrals (Table) for each of STRENGTHS: G (levels, p, x), g (levels, q)."""
+
+    def __init__(self, flow, h):
+        self.flow, self.h = flow, h
+        self.G, self.g = _integrals(h, [flow * float(w) for w in STRENGTHS])
+
+    def _mix(self, w, look):
+        w = np.asarray(w, np.float32)
+        i = np.clip(np.searchsorted(STRENGTHS, w, "right") - 1, 0, len(STRENGTHS) - 2)
+        k = np.clip((w - STRENGTHS[i]) / (STRENGTHS[i + 1] - STRENGTHS[i]), 0.0, 1.0)
+        return look(i) * (1 - k) + look(i + 1) * k
+
+    def G_at(self, w, p, x):
+        fp = np.clip(np.asarray(p, np.float32), 0.0, 1.0) * (_NP - 1)
+        fx = (np.clip(np.asarray(x, np.float32), -1.0, 1.0) + 1.0) * 0.5 * (_NX - 1)
+        i0, j0 = np.minimum(fp.astype(np.int32), _NP - 2), np.minimum(fx.astype(np.int32), _NX - 2)
+        a, b = fp - i0, fx - j0
+        flat = self.G.reshape(len(STRENGTHS), -1)
+        at = i0 * _NX + j0
+
+        def look(level):
+            q = flat[level, at] * (1 - b) + flat[level, at + 1] * b
+            return q * (1 - a) + (flat[level, at + _NX] * (1 - b) + flat[level, at + _NX + 1] * b) * a
+        return self._mix(w, look)
+
+    def stamp(self, w, q):
+        fq = np.clip(np.asarray(q, np.float32), 0.0, 1.0) * (_NX - 1)
+        i0 = np.minimum(fq.astype(np.int32), _NX - 2)
+        b = fq - i0
+        v = self._mix(w, lambda level: self.g[level, i0] * (1 - b) + self.g[level, i0 + 1] * b)
+        return np.where(np.asarray(q) >= 1.0, 0.0, v)
+
+
+_levels = {}
+
+
+def levels(flow, h):
+    key = (round(float(flow), 3), round(float(h), 3))
+    t = _levels.get(key)
+    if t is None:
+        if len(_levels) > 32:
+            _levels.clear()
+        t = _levels[key] = Levels(*key)
+    return t
+
+
+def smooth_normals(geo, tri, pos):
+    """The mesh's smooth (vertex) normals at points `pos` of triangles `tri`; the flat ones where it has none."""
+    tri = np.asarray(tri)
+    flat = geo.normal[tri]
+    flat = flat / np.maximum(np.linalg.norm(flat, axis=1, keepdims=True), 1e-12)
+    vn = getattr(geo, "VN", None)
+    if vn is None or not len(tri):
+        return flat
+    T = geo.T[tri]
+    a = geo.V[T[:, 0]]
+    v0, v1, v2 = geo.V[T[:, 1]] - a, geo.V[T[:, 2]] - a, np.asarray(pos) - a
+    d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1)
+    d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
+    den = np.maximum(d00 * d11 - d01 * d01, 1e-20)
+    w1, w2 = (d11 * d20 - d01 * d21) / den, (d00 * d21 - d01 * d20) / den
+    w = np.clip(np.stack([1 - w1 - w2, w1, w2], 1), 0, 1)
+    w /= np.maximum(w.sum(1, keepdims=True), 1e-12)
+    n = (vn[T] * w[..., None]).sum(1)
+    ln = np.linalg.norm(n, axis=1, keepdims=True)
+    return np.where(ln > 1e-6, n / np.maximum(ln, 1e-12), flat)
 
 
 def coverage(logt):

@@ -76,6 +76,12 @@ def set_sizes(materials, requested=None):
     return [min(native_size(m), top) if top else native_size(m) for m in materials]
 
 
+def output_folder(spp_path):
+    """Where a conversion goes when no folder is given: next to the .spp."""
+    stem = os.path.splitext(os.path.basename(spp_path))[0]
+    return os.path.join(os.path.dirname(os.path.abspath(spp_path)), "%s (PawPaint import)" % stem)
+
+
 def convert(spp_path, out_dir=None, resolution=None, layers=True, flat=True, baked=True, check=False,
             mesh_units="cm", substance_export=None, pawpaint_dir=None, handoff=True,
             log=print, progress=None, workers=0, engine="auto", detail="fast"):
@@ -84,9 +90,8 @@ def convert(spp_path, out_dir=None, resolution=None, layers=True, flat=True, bak
     progress(done, total, label) is called per texture set, if given."""
     t0 = time.time()
     spp_path = os.path.abspath(spp_path)
-    stem = os.path.splitext(os.path.basename(spp_path))[0]
     if out_dir is None:
-        out_dir = os.path.join(os.path.dirname(spp_path), "%s (PawPaint import)" % stem)
+        out_dir = output_folder(spp_path)
     os.makedirs(out_dir, exist_ok=True)
     # A conversion left here by an earlier run is being overwritten from now on.
     for old in ("import.json", "report.txt"):

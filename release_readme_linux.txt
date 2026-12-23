@@ -48,7 +48,8 @@ WHAT YOU GET, PER MATERIAL
     curvature, position, thickness...) are in the converted folder under materials/<name>/baked.
   - report.txt in the converted folder lists anything that couldn't be converted exactly.
   - log.txt in the converted folder is the whole run with times. If a conversion is slow
-    or fails, attach it to your GitHub issue.
+    or fails, press "Report a problem..." in the converter. You see everything
+    before it is sent; your .spp and textures never are.
 
 TIPS
   - Want shape keys? In the plugin choose Mesh: "My own model file" and give your FBX.

@@ -38,6 +38,7 @@ BLEND_MODES = ("Multiply", "Screen", "Overlay", "Add", "Soft Light", "Hard Light
 # such texels in the fix layer would leave dotted outlines when a layer is
 # recoloured later.
 TOL_FIX = 24.0 / 255.0
+EDGE_DROP = 40             # of 255: how far the coverage falls within 2 texels of a solid one at such an edge
 # The fit works through the texture in strips of rows. Every step is per texel,
 # so the result doesn't depend on the strip height; it only decides speed.
 # Small strips keep the working arrays inside the CPU's cache (a 4K strip of
@@ -90,6 +91,47 @@ JOINT_STEPS = 1            # steps of the joint edit (the layers' directions are
 # against the replay, as a share of EDIT_WEIGHT (the edits pay 1). 0 = nothing,
 # as before the joint edit existed.
 REWRITE_WEIGHT = 1.0
+# Texels that already match within TOL used to be left as they were, and an
+# explanation was good enough within TOL. In a wide soft shade the error passes
+# TOL along a line, so the picture was up to 8 levels off on one side of it and
+# exact on the other: contour lines in a smooth shadow (GitHub issue 6). So the
+# last step nudges every texel that is still more than SETTLE_MIN off towards
+# Substance's colour, with the smallest change of its live layers together.
+# (Solving the texels between 4/255 and TOL as well, instead of nudging them,
+# made the layers worse: one test project's eyes 1.97 -> 2.56 wrong layer-texels.)
+SETTLE = True
+SETTLE_MIN = 1.0 / 255.0
+SETTLE_MOST = 0.08             # how far the nudge may move one layer's coverage. Without a limit it pressed the
+                               # outlines of other layers into a smooth gradient: right picture, wrong layers
+FIX_FEATHER = 2.0              # the detail fix fades out from TOL down to this error (levels); 0 = hard edges
+SETTLE_SOLID = 3.0 / 255.0     # solid layers only help where the soft ones leave more than this
+# The correction (see correct): the first step of the fit, for every texel that is more than SETTLE_MIN off, however
+# far. It moves all layers of a texel together, each by how unsure its replay is THERE: at the rim of a spot the spot's
+# mask may be off by a texel or two, the smooth gradient under it is not. Without that, the change went to whatever
+# layer's colour helped most, and the gradient got an imprint of every spot. `solve` (which rewrites a texel as one layer,
+# or one over another, and so throws the other layers away) only sees what the correction can't explain, and `settle`
+# only what `solve` wrote. False = the fit as it was before.
+CORRECT = True
+UNSURE_RADIUS = 2              # texels: a mask is as unsure as it changes within this distance ...
+UNSURE_SOFT = 0.05             # ... plus this much where it is half covered
+UNSURE_SOLID = 0.2             # share of it that is left where the layer is solid: thinning a solid layer comes last
+CORRECT_SOFTNESS = 8.0 / 255.0 # picture error that weighs as much as moving a layer by all of its unsureness
+CORRECT_ROUNDS = 2             # the correction starts again from its result: a layer whose colour stands out gets there
+                               # fully (a stroke replayed too wide left a faint halo), one in nearly the same colour hardly moves on
+CORRECT_STEPS = 4              # the picture isn't linear in several coverages at once: steps per round
+CORRECT_MORE = 0.1             # added unsureness of every layer the replay has here, growing with the error that is left
+CORRECT_LEFT = (4.0 / 255.0, TOL)      # ... from the first (nothing) to the second (all of it)
+# Before the correction the replayed coverages are turned into the ones PawPaint needs for the same look (see mixed), but
+# only of layers the picture confirms: a mask that is wrong gets more wrong when it is converted. Decided once for a whole
+# layer (mixing_shares): deciding it texel by texel pressed the outlines of other layers into it.
+MIXING = 0.8                   # share of the way (all of it: more contour lines on one tail of a test project)
+MIXING_SURE = (2.0 / 255.0, 10.0 / 255.0)      # the replay, mixed as in Substance, is this far off its picture: fully / not confirmed
+MIXING_SEEN = (0.3, 0.1)       # a layer's full coverage would change the picture by this much: fully / not confirmed
+MIXING_SEEN_BLEND = (0.06, 0.02)               # the same for blend layers (a fur texture multiplied over everything changes little)
+MIXING_LAYER = (0.5, 0.2)      # so much of what a layer's conversion would change is confirmed: converted / left alone
+RAISE_OPACITY = True           # a layer at 50 % may need 73 % in PawPaint; its mask alone can't give that
+MIXING_ROWS = 96               # rows of the texture that are looked at for that
+CORRECT_TEXELS = 32768         # texels at a time (memory)
 
 
 def _f(a):
@@ -245,6 +287,7 @@ class Leaf:
         self.ancestors = ancestors
         self.mode = node.get("mode", "Normal")
         self.op = float(node.get("op", 1.0))
+        self.op_was = self.op      # the replay's; `op` can be raised (mixing_shares)
         c = node.get("content") or {}
         self.kind = c.get("kind")
         self.color = None          # (3,) or (res,res,3) uint8/float
@@ -301,7 +344,7 @@ class Leaf:
 
     def k0(self, y0, y1, n):
         """Replayed effective coverage (PawPaint terms) before fitting."""
-        return (self.op * self.anc_op * self._part(self.pp_cov, y0, y1, n)
+        return (self.op_was * self.anc_op * self._part(self.pp_cov, y0, y1, n)
                 * self._part(self.src, y0, y1, n) * self.base_mask(y0, y1, n))
 
     def max_k(self, y0, y1, n):
@@ -319,12 +362,22 @@ class Leaf:
                 return seen[id(a)]
             return a
         s = Leaf.__new__(Leaf)
-        s.exact, s.mode, s.op, s.kind = self.exact, self.mode, self.op, self.kind
+        s.exact, s.mode, s.op, s.op_was, s.kind = self.exact, self.mode, self.op, self.op_was, self.kind
         s.anc_op, s.fittable, s.spec = self.anc_op, self.fittable, None
         s.node = {"mask": cut(self.node.get("mask"))}
         s.ancestors = [{"mask": cut(f.get("mask"))} for f in self.ancestors]
         s.color, s.pp_cov, s.src = cut(self.color), cut(self.pp_cov), cut(self.src)
         return s
+
+
+def _own_mask(L, y0, y1):
+    """What decides a layer's own mask in rows y0:y1 (the rest of its coverage is a constant or what was painted),
+    in the form Leaf.strip gives, without its colour."""
+    s = Leaf.__new__(Leaf)
+    cut = lambda a: a[y0:y1] if isinstance(a, np.ndarray) and a.ndim >= 2 else a        # noqa: E731
+    s.node, s.src = {"mask": cut(L.node.get("mask"))}, cut(L.src)
+    s.ancestors = [{"mask": cut(f.get("mask"))} for f in L.ancestors]
+    return s
 
 
 def collect(stack):
@@ -518,10 +571,26 @@ def _fit_strip(job):
     cols = _cols(leaves, 0, h, n, {})
     colsT = turn_cols(cols)
     CT = _turned(C)
-    bad = inside & (np.abs(forward_turned(leaves, colsT, K, n) - CT).max(0) > TOL)
+    err = np.abs(forward_turned(leaves, colsT, K, n) - CT).max(0)
+    n_bad = int((inside & (err > TOL)).sum())
+    if job["mixing"] is not None:
+        mixed(leaves, colsT, K, job["mixing"], inside, h, n)
+        err = np.abs(forward_turned(leaves, colsT, K, n) - CT).max(0)
+    bad = inside & (err > TOL)
+    rest = inside                                             # what settle may nudge
+    Kc = None
+    if CORRECT and job["normal"]:
+        Kc = np.array(K, np.float32)
+        err = correct(leaves, colsT, Kc, CT, err, inside, job["normal"], job["blends"], job["evidence"], job["around"],
+                      h, n, job["trusted"])
+        rest = bad = inside & (err > TOL)
     if bad.any() and job["normal"]:
         K = solve(leaves, cols, K, C, bad, job["normal"], job["blends"], job["evidence"], 0, h, n, job["trusted"],
                   colsT)
+    if Kc is not None:
+        K = np.where(bad, K, Kc)
+    if SETTLE and job["normal"]:
+        settle(leaves, colsT, K, CT, rest, job["normal"], job["blends"], job["evidence"], h, n, job["trusted"])
     new = np.zeros((nl, h, res), np.uint8)
     for li, L in enumerate(leaves):
         if L.color is None or not L.fittable:
@@ -537,7 +606,7 @@ def _fit_strip(job):
     solid = inside & (vis >= 0.97) & (dom >= 0)
     np.add.at(dn, dom[solid], 1)
     np.add.at(db, dom[solid & (err > TOL)], 1)
-    return new, int(inside.sum()), int(bad.sum()), dn, db, (inside & (err > TOL)).reshape(h, res)
+    return new, int(inside.sum()), n_bad, dn, db, (inside & (err > TOL)).reshape(h, res)
 
 
 def _check_strip(job):
@@ -708,7 +777,15 @@ def _fit(mc, cache_rgb, coverage, log=print):
     # pass 1: fit the masks
     if workers > 1:
         log("      (%d layers to fit on %d CPU cores)" % (len(fit_idx), workers))
-    parts = run_strips(_fit_strip, jobs(normal=normal, blends=multiply, trusted=trusted,
+    def around(y0, y1):     # the masks a little beyond the strip: correct looks at each texel's surroundings
+        a, b = max(0, y0 - UNSURE_RADIUS), min(res, y1 + UNSURE_RADIUS)
+        return {"above": y0 - a, "inside": covm[a:b], "masks": {i: _own_mask(leaves[i], a, b) for i in fit_idx} if CORRECT else {}}
+    # (the tiles of a UDIM set become one stack, so their layers must keep the same opacity)
+    shares = (mixing_shares(leaves, cache_rgb, covm, res, RAISE_OPACITY and getattr(mc, "tile", None) is None)
+              if MIXING and normal else np.zeros(1))
+    lap("mixing")
+    parts = run_strips(_fit_strip, jobs(normal=normal, blends=multiply, trusted=trusted, around=around,
+                                        mixing=shares if shares.any() else None,
                                         evidence=lambda y0, y1: {i: e[y0:y1] for i, e in evidence.items()}),
                        workers, _Progress(log, "fitting masks", len(spans)), log)
     n_in = n_bad0 = 0
@@ -767,12 +844,25 @@ def _fit(mc, cache_rgb, coverage, log=print):
     # 'edges' and stayed visibly off.
     solid = vis_img >= 247
     edge = ~solid & (_dilate(solid.astype(np.uint8) * 255, 2) > 0)
+    # ... and at an edge the coverage changes within a few texels. The rim of a
+    # soft shade also touches solid texels, but it is not an edge.
+    edge &= _dilate(255 - vis_img, 2) >= EDGE_DROP
     tol8, fix8 = TOL * 255.0, TOL_FIX * 255.0
     still_img = covm & ((err_img > fix8) | ((err_img > tol8) & ~edge))
     n_fix = int(still_img.sum())
     if n_fix:
         resid[still_img, :3] = cache_rgb[..., :3][still_img]
         resid[still_img, 3] = 255
+        # Next to a wide patch the error falls off slowly. Without a soft edge
+        # the patch ends in a visible step: exact inside, up to TOL off outside.
+        wide = _opened(still_img, 1) if FIX_FEATHER else still_img
+        if FIX_FEATHER and wide.any():
+            a = np.clip((err_img.astype(np.float32) - FIX_FEATHER) / (tol8 - FIX_FEATHER), 0, 1)
+            a = (a * _near(wide, max(4, res // 32)) * 255 + 0.5).astype(np.uint8)
+            a[still_img | edge | ~covm] = 0
+            soft = a > 0
+            resid[soft, :3] = cache_rgb[..., :3][soft]
+            resid[soft, 3] = a[soft]
     stats = {"texels": n_in, "mismatch_before": n_bad0, "mismatch_after": n_bad1, "fixed": n_fix,
              "baked": [leaves[li].spec.get("name") for li in bake_ids if leaves[li].spec]}
     if n_fix:
@@ -783,6 +873,7 @@ def _fit(mc, cache_rgb, coverage, log=print):
             resid[grow, :3] = cache_rgb[..., :3][grow]
             resid[grow, 3] = 255
     stats["estimated"] = estimated
+    stats["opacity"] = {id(L.node): L.op for L in leaves if L.op != L.op_was}
     stats["edge"] = edge
     lap("detail fix")
     detail = getattr(log, "detail", None)
@@ -1239,6 +1330,294 @@ def solve(leaves, cols, K, C, bad, normal, blends, evidence, y0, y1, n, trusted=
             sel = sub[use_joint[sub]]
             K[j][idx[sel]] = Kj[j][sel]
     return K
+
+
+def _effects(leaves, cols, K, m):
+    """What one unit of coverage of each layer changes in the picture, per
+    texel and channel: {layer: (3, m)}. One pass up and one down the stack
+    (every blend mode works channel by channel), exact where something opaque
+    lies below."""
+    acc = np.zeros((3, m), np.float32)
+    acc_a = np.zeros(m, np.float32)
+    own, through = {}, {}
+    e = np.float32(1e-3)
+    for i, (L, c) in enumerate(zip(leaves, cols)):
+        if c is None:
+            continue
+        mode = L.mode if L.mode in BLEND_MODES else "Normal"
+        b = blend(mode, acc, c)
+        own[i] = b - acc * acc_a
+        if mode == "Normal":
+            through[i] = 1 - K[i]
+        else:
+            up = acc + np.where(acc > 0.5, -e, e)
+            through[i] = (1 - K[i]) + K[i] * (blend(mode, up, c) - b) / (up - acc)
+        acc, acc_a = _merge_turned(acc, acc_a, c, K[i], mode)
+    t = np.ones((3, m), np.float32)
+    for i in sorted(own, reverse=True):
+        own[i] = own[i] * t
+        t = t * through[i]
+    return own
+
+
+def _ramp(x, ends):
+    """1 at ends[0], 0 at ends[1]"""
+    return np.clip((x - ends[1]) / (ends[0] - ends[1]), 0, 1)
+
+
+def _converted(leaves, cs, K, most):
+    """Substance mixes soft edges in linear light, PawPaint mixes the stored (sRGB) values: the same coverage looks
+    different in the two. Bottom to top, the coverage with which PawPaint comes closest to the look each layer gives in
+    Substance (least squares over the three channels). `most`: {layer: the most coverage it can have}.
+    Returns (coverages, Substance's look)."""
+    from .procedural import _linear_to_srgb, _srgb_to_linear
+    m = K.shape[1]
+    new = np.array(K, np.float32)
+    lin, la = np.zeros((3, m), np.float32), np.zeros(m, np.float32)               # Substance's mix, linear light
+    sto, sa = np.zeros((3, m), np.float32), np.zeros(m, np.float32)               # PawPaint's mix, stored values
+    for j, (L, c) in enumerate(zip(leaves, cs)):
+        k = K[j]
+        if c is None or not k.any():
+            continue
+        lin, la = _merge_turned(lin, la, _srgb_to_linear(c), k, L.mode)
+        if j in most:
+            have = sto * sa
+            full, fa = _merge_turned(sto, sa, c, np.ones(m, np.float32), L.mode)
+            d = full * fa - have                                                  # what full coverage changes
+            dd = (d * d).sum(0)
+            k2 = np.where(dd > 1e-4, ((_linear_to_srgb(lin * la) - have) * d).sum(0) / np.maximum(dd, 1e-4), k)
+            k2 = np.clip(k2, 1 - (1 - k) ** (1 / 2.2), k ** (1 / 2.2))            # black on white .. white on black
+            k2 = np.where((k <= 0) | (k >= 1), k, k2)
+            new[j] = np.minimum(k2, np.maximum(most[j], k))
+        sto, sa = _merge_turned(sto, sa, c, new[j], L.mode)
+    return new, _linear_to_srgb(lin * la)
+
+
+def mixing_shares(leaves, cache, inside, res, raise_opacity=False):
+    """How far each layer's coverage is converted (see MIXING), from some rows of the texture. With `raise_opacity` a
+    converted layer also gets the opacity (Leaf.op) it needs for the strongest coverage in its confirmed parts."""
+    could, is_ = np.zeros(len(leaves)), np.zeros(len(leaves))
+    need = {j: [] for j, L in enumerate(leaves) if raise_opacity and L.fittable and L.op < 0.999}
+    for y in range(res // (2 * MIXING_ROWS) if res > MIXING_ROWS else 0, res, max(1, res // MIXING_ROWS)):
+        K = np.stack([np.clip(L.k0(y, y + 1, res), 0, 1) for L in leaves], 0)
+        at = np.nonzero(((K > 0.004) & (K < 0.996)).any(0) & inside[y])[0]
+        if not len(at):
+            continue
+        K = K[:, at]
+        cs = take_cols(turn_cols(_cols(leaves, y, y + 1, res, {})), at)
+        most = {j: np.asarray(L.max_k(y, y + 1, res))[at] / (L.op if j in need else 1.0)
+                for j, L in enumerate(leaves) if L.fittable}
+        new, look = _converted(leaves, cs, K, most)
+        sure = _ramp(np.abs(look - _turned(_f(cache[y, at, :3]))).max(0), MIXING_SURE)
+        for j, e in _effects(leaves, cs, K, len(at)).items():
+            d = np.abs(new[j] - K[j])
+            could[j] += d.sum()
+            seen = MIXING_SEEN if leaves[j].mode == "Normal" else MIXING_SEEN_BLEND
+            is_[j] += (d * sure * _ramp(np.abs(e).max(0), seen)).sum()
+            if j in need:
+                w = (K[j] > 0.004) & (sure > 0.5) & (most[j] > 1e-3)
+                need[j].append(np.stack([new[j][w], K[j][w]]) / most[j][w])
+    sure = _ramp(is_ / np.maximum(could, 1e-6), MIXING_LAYER)
+    for j, parts in need.items():
+        full, now = np.concatenate(parts, 1) if parts else np.zeros((2, 0))
+        if sure[j] > 0 and len(full) > 50:           # room for all of it, whatever MIXING is
+            op = float(np.clip(np.percentile(now + sure[j] * (full - now), 99), 0, 1))
+            if op > leaves[j].op + 0.005:
+                leaves[j].op = round(op, 3)
+    return MIXING * sure
+
+
+def mixed(leaves, colsT, K, shares, inside, h, n):
+    """Convert the coverages (_converted) by each layer's share, in place, where some layer is partly there."""
+    idx = np.nonzero(((K > 0.004) & (K < 0.996)).any(0) & inside)[0]
+    most = {j: np.asarray(L.max_k(0, h, n)) for j, L in enumerate(leaves) if L.fittable}
+    for a in range(0, len(idx), CORRECT_TEXELS):
+        at = idx[a:a + CORRECT_TEXELS]
+        K0 = K[:, at]
+        new, _ = _converted(leaves, take_cols(colsT, at), K0, {j: v[at] for j, v in most.items()})
+        K[:, at] = K0 + np.asarray(shares, np.float32)[:, None] * (new - K0)
+
+
+def _unsure(around, j, h, res):
+    """How much layer j's replayed mask changes within UNSURE_RADIUS of each texel (0..1), inside the UV islands: the
+    empty space next to an island is not an edge of the mask."""
+    from .masks import _dilate
+    q = around["inside"]
+    a = around["masks"][j]
+    m = a.base_mask(0, q.shape[0], q.size) * a._part(a.src, 0, q.shape[0], q.size)
+    m = (np.clip(m, 0, 1) * 255 + 0.5).astype(np.uint8).reshape(q.shape)
+    most = _dilate(np.where(q, m, 0).astype(np.uint8), UNSURE_RADIUS).astype(np.float32)
+    gap = _dilate(np.where(q, 255 - m, 0).astype(np.uint8), UNSURE_RADIUS)          # 255 - the least
+    y = around["above"]
+    return (np.maximum(most + gap - 255, 0) / 255)[y:y + h].reshape(-1)
+
+
+def correct(leaves, colsT, K, CT, err, inside, normal, blends, evidence, around, h, n, trusted=()):
+    """The first step of the fit (see CORRECT), in place. `err`: how far off the replay is. Returns what is left of it."""
+    err = np.array(err, np.float32)
+    todo = np.nonzero(inside & (err > SETTLE_MIN))[0]
+    if not len(todo):
+        return err
+    res = n // h
+    layers = {}                                # layer -> unsure, least, most, may it move at all (at `todo`)
+    under = np.zeros(len(todo), np.float32)
+    for j in sorted(list(normal) + list(blends)):
+        k = K[j][todo]
+        ev = evidence[j].reshape(-1)[todo]
+        if not (k.any() or ev.any()):
+            continue
+        kmax = np.maximum(np.asarray(leaves[j].max_k(0, h, n), np.float32)[todo], k)
+        full = k >= 0.98 * kmax
+        may = (kmax > 1e-3) & ((k > 0) | (ev > 0))
+        if leaves[j].mode == "Normal":
+            may &= (under > 0.5) | ~full       # nothing under it: thinning it out would only show the black behind it
+            under = under + (1 - under) * np.clip(k, 0, 1)
+        if j in trusted:
+            may &= (k > 0) & ~full
+        if not may.any():
+            continue
+        s = UNSURE_SOFT * 4 * k * (1 - k) + _unsure(around, j, h, res)[todo] * kmax
+        s = s * (UNSURE_SOLID + (1 - UNSURE_SOLID) * np.clip(5 * (1 - k / np.maximum(kmax, 1e-3)), 0, 1))
+        s = np.where(may, s, 0).astype(np.float32)
+        layers[j] = (np.where(s < 1e-4, 0, s), np.zeros(len(todo), np.float32), kmax, may)
+    first, last = CORRECT_LEFT
+    for a in range(0, len(todo), CORRECT_TEXELS):
+        part = slice(a, a + CORRECT_TEXELS)
+        idx = todo[part]
+        here = {j: tuple(v[part] for v in vs) for j, vs in layers.items()}
+        cs, Cs, K0 = take_cols(colsT, idx), CT[:, idx], K[:, idx]
+        Kn, e = _pull(leaves, cs, K0, Cs, err[idx], {j: v[:3] for j, v in here.items() if v[0].any()})
+        w = np.nonzero(e > first)[0]
+        if len(w):
+            # what is left: every layer that is here gets more freedom, the more the further the texel still is off
+            # (gradually: a switch at one error would draw a contour line)
+            g = CORRECT_MORE * np.clip((e[w] - first) / (last - first), 0, 1)
+            more = {j: (s[w] + g * may[w], lo[w], hi[w]) for j, (s, lo, hi, may) in here.items()}
+            Kn[:, w], e[w] = _pull(leaves, take_cols(cs, w), K0[:, w], Cs[:, w], err[idx[w]], more)
+        K[:, idx] = Kn
+        err[idx] = e
+    return err
+
+
+def _pull(leaves, cs, K, C, err, layers):
+    """Move the coverages `layers` {j: (unsure, least, most)} so that
+        (picture error / CORRECT_SOFTNESS)^2 + the sum of (change / unsure)^2
+    is smallest, CORRECT_ROUNDS times. Returns the coverages and the largest channel error of each texel."""
+    K, err = np.array(K, np.float32), np.array(err, np.float32)
+    for _ in range(CORRECT_ROUNDS if layers else 0):
+        w = np.nonzero(err > SETTLE_MIN)[0]
+        if not len(w):
+            break
+        m = len(w)
+        ct, Cw, K0 = take_cols(cs, w), C[:, w], K[:, w]
+        on = {j: tuple(v[w] for v in vs) for j, vs in layers.items()}
+        on = {j: vs for j, vs in on.items() if vs[0].any()}
+        Kt, best, e_best = K0.copy(), K0.copy(), err[w]
+        for _ in range(CORRECT_STEPS):
+            eff = _effects(leaves, ct, Kt, m)
+            r = Cw - forward_turned(leaves, ct, Kt, m)
+            for j in on:
+                r = r + eff[j] * (Kt[j] - K0[j])              # what the whole change has to bring
+            free = {j: s > 0 for j, (s, _, _) in on.items()}
+            d = {j: np.zeros(m, np.float32) for j in on}
+            for _ in range(3):                                # a layer at its limit stays there, the others take over
+                A = np.zeros((m, 3, 3), np.float32) + np.float32(CORRECT_SOFTNESS ** 2) * np.eye(3, dtype=np.float32)
+                left = r.copy()
+                for j, (s, _, _) in on.items():
+                    t = eff[j] * (s * free[j])
+                    A += t.T[:, :, None] * t.T[:, None, :]
+                    left -= eff[j] * np.where(free[j], 0, d[j])
+                y = np.linalg.solve(A, left.T[:, :, None])[:, :, 0].T
+                hit_any = False
+                for j, (s, lo, hi) in on.items():
+                    want = np.where(free[j], s * s * (eff[j] * y).sum(0), d[j])
+                    d[j] = np.clip(want, lo - K0[j], hi - K0[j])
+                    hit = free[j] & (d[j] != want)
+                    free[j] = free[j] & ~hit
+                    hit_any |= bool(hit.any())
+                if not hit_any:
+                    break
+            for j in on:
+                Kt[j] = K0[j] + d[j]
+            e = np.abs(forward_turned(leaves, ct, Kt, m) - Cw).max(0)
+            better = e < e_best
+            best[:, better] = Kt[:, better]
+            e_best = np.where(better, e, e_best)
+        K[:, w] = best
+        err[w] = e_best
+    return K, err
+
+
+def settle(leaves, colsT, K, CT, inside, normal, blends, evidence, h, n, trusted=()):
+    """Nudge the texels that are nearly right (see SETTLE), in place. How far a
+    layer may move shrinks to nothing where its coverage (or the evidence for
+    it) fades out and where it becomes solid, so the nudge fades out as well
+    instead of stopping along a line."""
+    err = np.abs(forward_turned(leaves, colsT, K, n) - CT).max(0)
+    idx = np.nonzero(inside & (err > SETTLE_MIN))[0]
+    m = len(idx)
+    if not m:
+        return
+    cs, Cs = take_cols(colsT, idx), CT[:, idx]
+    Ks = np.asarray(K[:, idx], np.float32)
+    was = err[idx]
+    soft, solid = {}, {}                       # layer -> (least, most) coverage it may get
+    under = np.zeros(m, np.float32)
+    for j in sorted(list(normal) + list(blends)):
+        k = Ks[j]
+        kmax = np.maximum(np.asarray(leaves[j].max_k(0, h, n)[idx], np.float32), k)
+        reach = k if j in trusted else np.maximum(k, evidence[j].reshape(-1)[idx] / np.float32(255.0) * kmax)
+        most = np.minimum(k + np.minimum(reach, SETTLE_MOST), kmax)
+        least = np.maximum(k - np.minimum(kmax - k, SETTLE_MOST), 0)
+        if leaves[j].mode == "Normal":
+            # nothing under it: thinning it out would only show the black behind it
+            least = np.where(under > 0.5, least, k)
+            open_ = np.where(under > 0.5, 0, k)
+            under = under + (1 - under) * np.clip(k, 0, 1)
+        else:
+            open_ = np.zeros(m, np.float32)
+        if (most > least).any():
+            soft[j] = (least, most)
+        if j not in trusted:
+            solid[j] = (open_, most)
+    for bounds, leave in ((soft, 0.0), (soft, 0.0), (solid, SETTLE_SOLID)):
+        # a solid layer that turns a little see-through shows when what is under
+        # it is edited, so solid layers only take what the soft ones leave
+        # beyond SETTLE_SOLID
+        todo = np.nonzero(was > max(leave, SETTLE_MIN))[0]
+        if not bounds or not len(todo):
+            continue
+        ct = take_cols(cs, todo)
+        Kt = Ks[:, todo]
+        eff = _effects(leaves, ct, Kt, len(todo))
+        d = (Cs[:, todo] - forward_turned(leaves, ct, Kt, len(todo))) * (1 - np.float32(leave) / was[todo])
+        A = np.zeros((len(todo), 3, 3), np.float32)
+        for j, (lo, hi) in bounds.items():
+            # a layer that can't move takes no part, or the others would do too little
+            eff[j] = eff[j] * (hi[todo] - lo[todo] > 1e-3)
+            A += eff[j].T[:, :, None] * eff[j].T[:, None, :]
+        A += np.float32(JOINT_RIDGE) * np.eye(3, dtype=np.float32)
+        y = np.linalg.solve(A, d.T[:, :, None])[:, :, 0].T            # (3, texels)
+        Kn = Kt.copy()
+        for j, (lo, hi) in bounds.items():
+            Kn[j] = np.clip(Kt[j] + (eff[j] * y).sum(0), lo[todo], hi[todo])
+        now = np.abs(Cs[:, todo] - forward_turned(leaves, ct, Kn, len(todo))).max(0)
+        better = now < was[todo]
+        Ks[:, todo[better]] = Kn[:, better]
+        was[todo[better]] = now[better]
+    K[:, idx] = Ks
+
+
+def _near(mask, r):
+    """1 in and at the edge of a yes/no picture, fading to 0 over about 2r texels around it."""
+    from .masks import _dilate
+    a = (_dilate(mask.astype(np.uint8), r) > 0).astype(np.float32)
+    for ax in (0, 1):
+        c = np.cumsum(np.concatenate([np.zeros_like(a.take([0], ax)), a], ax), ax, dtype=np.float64)
+        i = np.arange(a.shape[ax])
+        hi, lo = np.minimum(i + r + 1, a.shape[ax]), np.maximum(i - r, 0)
+        a = ((c.take(hi, ax) - c.take(lo, ax)) / (2 * r + 1)).astype(np.float32)
+    return a
 
 
 SCALAR_SPREAD = 3.0 / 255.0   # a layer's value is uniform when its texels vary less than this

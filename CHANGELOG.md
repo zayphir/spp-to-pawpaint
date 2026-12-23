@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.0 – 2026-12-22
+The editable layers are much closer to Substance, one by one, and problems can be reported from the program itself. Convert your projects again, and let the converter update the plugin.
+
+### Better layers
+On our test projects, about a third fewer spots are wrong when you look at a single layer.
+- **Soft brushes** look like Substance's: the brush's real shape on curved parts, soft strokes at full strength, and paths that end in a thin point. Measured with single brush dabs in Substance.
+- **A smooth gradient stays smooth.** It could carry the outlines of the spots painted over it, which showed when you hid or recoloured the spots.
+- **Soft edges and see-through layers have the right look without the Detail fix.** PawPaint mixes colours differently from Substance, so some layers now come in with a higher opacity than in Substance (for example 69 % instead of 60 %). That is on purpose: it gives the same look.
+
+### Fixed
+- **Soft shading had contour lines**, like the lines on a map, when the 'Substance Result' layer was hidden. Shades are smooth now, and the editable layers are closer to Substance.
+- **A layer with an effect that can't be rebuilt** (such as Baked Lighting Stylized) hid all the layers below it since 0.8.0.
+- **Strokes with UV alignment** could draw a bar across the texture between two UV islands.
+- **Blurred masks** mixed in the empty space around a UV island, which made their borders too light or too dark.
+
+### New
+- **"Report a problem..."** in the converter and in the PawPaint plugin. It shows you everything before you send it, takes out your user name and folders, and never sends your `.spp`, textures or model. See "Reporting a problem" in the README.
+
 ## 0.8.0 – 2026-12-22
 A full review of the converter and the plugin against Substance itself, and UDIM projects. Convert your projects again, and let the converter update the plugin.
 

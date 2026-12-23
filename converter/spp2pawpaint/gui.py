@@ -134,6 +134,8 @@ def run_gui(initial=None):
     open_btn.pack(side="left", padx=6)
     copy_btn = ttk.Button(btns, text="Copy path", state="disabled")
     copy_btn.pack(side="left")
+    report_btn = ttk.Button(btns, text="Report a problem...")
+    report_btn.pack(side="left", padx=6)
     ttk.Label(btns, text="Then in PawPaint: Plugins > Substance Importer > Import").pack(side="right")
 
     def log(m):
@@ -148,8 +150,9 @@ def run_gui(initial=None):
                               progress=lambda d, t, label: msgs.put(("progress", (d, t, label))), **kw)
             msgs.put(("done", out))
         except Exception as e:
-            msgs.put(("log", traceback.format_exc()))
-            msgs.put(("error", str(e)))
+            text = traceback.format_exc()
+            msgs.put(("log", text))
+            msgs.put(("error", (str(e), text)))
 
     def start():
         path = path_var.get().strip().strip('"')
@@ -158,7 +161,7 @@ def run_gui(initial=None):
             return
         if state["busy"]:
             return
-        state["busy"] = True
+        state.update(busy=True, spp=path)
         convert_btn.configure(state="disabled")
         r = res_var.get()
         engine = next(k for k, v in ENG.items() if v == eng_var.get())
@@ -176,6 +179,38 @@ def run_gui(initial=None):
         bar.configure(value=0)
         threading.Thread(target=worker, args=(path, kw), daemon=True).start()
     convert_btn.configure(command=start)
+
+    def report(extra="", folder=None):
+        from .pawpaint_log import project_of
+        from .report_gui import ReportWindow
+        old = state.get("report")
+        if old is not None and old.win.winfo_exists():       # one at a time, so nothing typed is lost
+            old.to_front()
+            return
+        if folder:
+            path = project_of(folder)
+        else:
+            path = state.get("spp") or path_var.get().strip().strip('"')
+            path = path if path and os.path.isfile(path) else None
+        state["report"] = ReportWindow(root, path, extra, folder)
+        if folder is not None:
+            state["report"].to_front()
+
+    def watch_plugin():
+        """'Report a problem' in the PawPaint plugin (see pawpaint_log.py)."""
+        import time
+        from .pawpaint_log import Requests
+        asked = Requests()
+        while True:
+            try:
+                folder = asked.poll()
+                if folder is not None:
+                    msgs.put(("report", folder if os.path.isdir(folder) else ""))
+            except Exception:
+                pass
+            time.sleep(1)
+    threading.Thread(target=watch_plugin, daemon=True).start()
+    report_btn.configure(command=report)
 
     def open_folder():
         if state["out"]:
@@ -209,10 +244,14 @@ def run_gui(initial=None):
                     open_btn.configure(state="normal")
                     copy_btn.configure(state="normal")
                     log("\nNext: open PawPaint > Plugins > Substance Importer and click Import.")
+                elif kind == "report":
+                    report(folder=val)
                 elif kind == "error":
                     state["busy"] = False
                     convert_btn.configure(state="normal")
-                    messagebox.showerror("SppToPawPaint", "Conversion failed:\n%s" % val)
+                    if messagebox.askyesno("SppToPawPaint", "Conversion failed:\n%s\n\nReport this problem? You see "
+                                           "everything before it is sent." % val[0], icon="error"):
+                        report(val[1])
         except queue.Empty:
             pass
         root.after(100, pump)

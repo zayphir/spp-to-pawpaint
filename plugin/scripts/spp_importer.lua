@@ -13,7 +13,7 @@
 --
 -- Unofficial community tool, not made or supported by PawWorks or Adobe.
 
-local IMPORTER_VERSION = "0.8.0"
+local IMPORTER_VERSION = "0.9.0"
 local PENDING_FILE = "scripts/spp_importer_pending.json"
 
 local MESH_SPP, MESH_OWN, MESH_OPEN = 1, 2, 3
@@ -186,6 +186,34 @@ local function usePending(quiet)
     state.pendingText = string.format("Latest conversion: %s (%s)", tostring(nonNull(p.source) or "?"), when)
     if not quiet then setStatus("Ready - click Import.") else state.status = "Ready - click Import." end
     return true
+end
+
+-- -- problem reports ------------------------------------------------------------
+-- A script can't use the network or start a program. So this only writes what
+-- it knows to PawPaint's log; the converter reads that, opens its report window
+-- and sends nothing until the user presses Send there.
+local reports = 0
+
+local function reportProblem()
+    reports = reports + 1
+    local function line(key, value) pp.log("[spp-report] " .. key .. ": " .. tostring(value)) end
+    line("begin", reports)
+    line("folder", state.lastFolder or resolveFolder(state.folder) or "")
+    line("plugin", IMPORTER_VERSION)
+    line("options", string.format("mesh %d, size %d, result %d, layers %s, baked %s, height %s, matte %s",
+        state.meshSource, state.size, state.flatMode, tostring(state.layers), tostring(state.baked),
+        tostring(state.height), tostring(state.matte)))
+    line("status", state.status)
+    if pp.mesh.isLoaded() then
+        for i = 0, math.min(pp.mesh.materialCount(), 200) - 1 do
+            line("material", string.format("%d '%s' %s", i, tostring(pp.mesh.materialName(i)),
+                CAN.materialSize and tostring(pp.project.materialResolution(i)) or ""))
+        end
+    end
+    line("end", reports)
+    state.reportText = "The SppToPawPaint window now asks what went wrong.\n"
+        .. "Not open? Start SppToPawPaint within an hour,\nand it asks then. Nothing is sent before you press Send."
+    buildPanel()
 end
 
 -- -- building the import spec -----------------------------------------------
@@ -944,6 +972,8 @@ local function startImport()
     end
     state.busy = true
     state.cancelled = false
+    state.lastFolder = folder
+    state.reportText = nil
 
     if state.meshSource == MESH_OPEN then
         if not pp.mesh.isLoaded() then
@@ -1086,6 +1116,9 @@ buildPanel = function()
     end
     w[#w + 1] = { type = "separator" }
     w[#w + 1] = { type = "text", text = state.status }
+    w[#w + 1] = { type = "separator" }
+    w[#w + 1] = { type = "button", label = "Report a problem...", onClick = reportProblem }
+    if state.reportText then w[#w + 1] = { type = "text", text = state.reportText } end
     pp.ui.panel(panelName, w)
 end
 

@@ -18,6 +18,7 @@ from PIL import Image, ImageFilter
 from . import brushmodel as BM
 from . import procedural as P
 from . import strokes2d as S2
+from .geometry import Geometry
 from .strokes2d import duplicate_matrices as _duplicate_matrices
 from .strokes2d import stroke_pressure as _stroke_pressure
 
@@ -31,28 +32,11 @@ BLEND_PASSTHROUGH = 25   # folders with no blending entry default to it as well
 BLEND_REPLACE = 1
 # Isolated mask folders start from opaque black (see _eval_action).
 MASK_GROUP_BLACK = True
-UV_SAME_ISLAND = True            # UV-view stamps only reach the UV island under the cursor
+UV_SAME_ISLAND = False           # True: UV-view stamps only reach the UV island under the cursor (not so in Substance)
+# UV alignment: a step in the texture this many times longer than on the surface goes to another island
+# (no line between the two); such a step is looked at again in so many parts, to reach the seam.
+UV_JUMP, UV_JUMP_STEPS = 3.0, 16
 UV_MIRROR = True                 # apply stroke symmetry to UV-view strokes (via the 3D surface)
-# Back-face culling of brush stamps. A brush with Substance's default
-# alignment (DataBrush.alignment 3, 'Tangent | Wrap' in the brush settings)
-# wraps onto every surface inside its stamp, whichever way that surface
-# faces; skipping surfaces that face away from the stroke's camera (or, in
-# the UV view, from the surface under the cursor) left stripes on round parts
-# painted from several sides and missed the far side of thin ones. Checked
-# against Substance's own per-layer pictures of four projects: with wrap
-# brushes painting everything in the stamp no texture set got worse and the
-# hand-painted gradient layers of one project went from 65 to 43 wrong
-# layer-texels per 100. Other alignments keep the culling: for alignment 2
-# (seen on UV-view strokes) the pictures disagree between projects.
-ALIGN_WRAP = 3
-WRAP_BRUSH_CULLS = False
-
-
-def brush_culls(brush):
-    """True when this brush's stamps skip surfaces that face away."""
-    if not brush.get("cullingEnabled", True):
-        return False
-    return WRAP_BRUSH_CULLS or int(brush.get("alignment", ALIGN_WRAP)) != ALIGN_WRAP
 # Polygon-fill picks and brush strokes only see the meshes of the layer's own
 # texture set: other texture sets never block them. Measured against
 # Substance's per-layer export of a test project: the fur cards (texture set 'fluff') sit
@@ -138,7 +122,7 @@ def _bezier_points(keys, step, closed=False):
         first = next((i for i, k in enumerate(keys) if k.get("type") in (0, 1)), None)
         if first is not None:
             keys = keys[first:] + keys[:first] + [keys[first]]
-    pts = [(np.asarray(k["position"], np.float64), k["type"], k.get("pressure", 1.0),
+    pts = [(np.asarray(k["position"], np.float64), k["type"], 1.0 if k.get("pressure") is None else float(k["pressure"]),
             np.asarray(k.get("normal") or [0, 0, 0], np.float64)) for k in keys]
     anchors = [i for i, p in enumerate(pts) if p[1] in (0, 1)]
     out = []
@@ -151,12 +135,13 @@ def _bezier_points(keys, step, closed=False):
         n = max(2, int(np.ceil(length / max(step, 1e-9))) + 1)
         t = np.linspace(0, 1, n)[:, None]
         seg = ((1 - t) ** 3) * p0 + 3 * ((1 - t) ** 2) * t * p1 + 3 * (1 - t) * t * t * p2 + (t ** 3) * p3
-        pr = np.linspace(pts[a][2] or 1.0, pts[b][2] or 1.0, n)
+        e = t[:, 0] * t[:, 0] * (3 - 2 * t[:, 0])      # the width eases from one anchor to the next (0 = a pointed end)
+        pr = pts[a][2] + (pts[b][2] - pts[a][2]) * e
         na, nb = pts[a][3], pts[b][3]
         nrm = (1 - t) * na + t * nb
         out.extend(zip(seg, pr, nrm))
     if not out and pts:
-        out = [(pts[0][0], 1.0, pts[0][3])]
+        out = [(pts[0][0], pts[0][2], pts[0][3])]
     return out
 
 
@@ -169,6 +154,47 @@ def as_list(x):
     if isinstance(x, dict):
         return [x]
     return list(x)
+
+def _bary(geo, tri, pos):
+    """Barycentric weights (n, 3), inside the triangle, of points near triangles `tri`."""
+    T = geo.T[tri]
+    a = geo.V[T[:, 0]]
+    v0, v1, v2 = geo.V[T[:, 1]] - a, geo.V[T[:, 2]] - a, np.asarray(pos) - a
+    d00, d01, d11 = (v0 * v0).sum(1), (v0 * v1).sum(1), (v1 * v1).sum(1)
+    d20, d21 = (v2 * v0).sum(1), (v2 * v1).sum(1)
+    den = np.maximum(d00 * d11 - d01 * d01, 1e-20)
+    w1, w2 = (d11 * d20 - d01 * d21) / den, (d00 * d21 - d01 * d20) / den
+    w = np.clip(np.stack([1 - w1 - w2, w1, w2], 1), 0, 1)
+    return w / np.maximum(w.sum(1, keepdims=True), 1e-12)
+
+
+def _uv_at(geo, tri, pos, ok):
+    """The mesh's own UV at surface points."""
+    base = getattr(geo, "base", geo)
+    out = np.zeros((len(pos), 2))
+    k = np.nonzero(ok)[0]
+    if len(k):
+        t = np.asarray(tri)[k]
+        out[k] = (_bary(base, t, np.asarray(pos)[k])[..., None] * base.UV[base.T[t]]).sum(1)
+    return out
+
+
+class FlatTexture(Geometry):
+    """The texture as a mesh: one square whose 3D positions are its UVs."""
+
+    mesh_island = uv_island = welded = tri_radius = None      # plain values here, worked out from a scene there
+
+    def __init__(self):     # no Geometry.__init__: there is no scene behind it
+        self.V = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float64)
+        self.UV = self.V[:, :2].copy()
+        self.VN = np.repeat(np.array([[0.0, 0.0, 1.0]]), 4, 0)
+        self.T = np.array([[0, 1, 2], [0, 2, 3]], np.int64)
+        self.normal = np.repeat(np.array([[0.0, 0.0, 1.0]]), 2, 0)
+        self.part = np.zeros(2, np.int64)
+        self.mesh_island = np.zeros(2, np.int64)
+        self.uv_island = np.zeros(2, np.int64)
+        self.centroid = self.V[self.T].mean(1)
+
 
 class RegionCover:
     """Brush coverage that only touches part of the texture: a sub-image at
@@ -205,7 +231,14 @@ def as_full(cover):
 
 
 class Buffer:
-    """A grayscale layer with coverage: value v and alpha a in [0, 1]."""
+    """A grayscale layer with coverage: alpha a in [0, 1], and v = value x
+    alpha (what the layer looks like over black). A mask itself has alpha 1
+    everywhere; the strokes of one paint effect are collected in a buffer
+    that starts empty and is then laid over the mask."""
+
+    def straight(self):
+        """The value alone, where there is any."""
+        return np.where(self.a > 1e-6, self.v / np.maximum(self.a, 1e-6), 0.0).astype(np.float32)
 
     def __init__(self, res, value=0.0, alpha=0.0):
         self.v = np.full((res, res), value, np.float32)
@@ -230,13 +263,15 @@ class Buffer:
 
     def erase(self, cover, opacity=1.0):
         if isinstance(cover, RegionCover):
-            a, c = self.a[cover.slices()], cover.data
+            v, a, c = self.v[cover.slices()], self.a[cover.slices()], cover.data
         else:
-            a, c = self.a, cover
+            v, a, c = self.v, self.a, cover
         op = np.float32(opacity)
         if _ne is not None:
+            _ne.evaluate("v * (1 - c * op)", out=v, casting="same_kind")
             _ne.evaluate("a * (1 - c * op)", out=a, casting="same_kind")
             return
+        v *= 1.0 - c * op
         a *= 1.0 - c * op
 
     def blend_onto(self, dst, mode, opacity):
@@ -246,21 +281,22 @@ class Buffer:
         other = MASK_BLENDS.get(mode) if mode != BLEND_MULTIPLY else None
         if other is not None:   # Lighten, Darken, Screen, Add, Subtract, ... (ids measured in Substance)
             k = sa * op
-            dv += (other(dv, sv) - dv) * k
+            dv += (other(dv, self.straight()) - dv) * k
             da += (1.0 - da) * k
             return
         if _ne is not None:
             if mode == BLEND_MULTIPLY:
-                _ne.evaluate("dv * (1 + (sv - 1) * (sa * op))", out=dv, casting="same_kind")
+                _ne.evaluate("dv * (1 + (sv - sa) * op)", out=dv, casting="same_kind")
             else:
-                _ne.evaluate("dv + (sv - dv) * (sa * op)", out=dv, casting="same_kind")
+                _ne.evaluate("dv * (1 - sa * op) + sv * op", out=dv, casting="same_kind")
             _ne.evaluate("da + (1 - da) * (sa * op)", out=da, casting="same_kind")
             return
         k = sa * op
         if mode == BLEND_MULTIPLY:
-            dv *= 1.0 + (sv - 1.0) * k
+            dv *= 1.0 + (sv - sa) * op
         else:  # Normal, Replace and everything else
-            dv += (sv - dv) * k
+            dv *= 1.0 - k
+            dv += sv * op
         da += (1.0 - da) * k
 
 
@@ -594,7 +630,7 @@ class MaskBuilder:
             self._posmap = (pos[ys, xs].astype(np.float64), ys, xs)
         return self._posmap
 
-    def _stamp_cover(self, centers, radius, hardness, cull=None, flow=1.0, weight=1.0):
+    def _stamp_cover(self, centers, radius, hardness, rule=(BM.ALIGN_WRAP, None), flow=1.0, weight=1.0):
         """Coverage of brush stamps on the surface, in UV space, with
         Substance's stamp model (brushmodel.py): within one action's stamps,
         alpha = 1 - prod(1 - flow * falloff).
@@ -607,24 +643,24 @@ class MaskBuilder:
         if len(centers) == 0:
             return cover
         C = np.array([c[0] for c in centers], np.float64)
-        R = radius * np.maximum(np.array([c[1] for c in centers], np.float64), 0.05)
+        R = radius * np.maximum(np.array([c[1] for c in centers], np.float64), 1e-3)
+        weight = np.broadcast_to(np.asarray(weight, np.float64), R.shape)
         N = np.array([c[2] if len(c) > 2 and c[2] is not None else (0, 0, 0) for c in centers], np.float64)
         nl = np.linalg.norm(N, axis=1)
         N = np.where(nl[:, None] > 1e-9, N / np.maximum(nl[:, None], 1e-9), 0)
-        # Substance's brush culling: skip surfaces facing away from the stroke
-        cos_thr = None if cull is None else float(np.cos(np.clip(cull, 0, 1) * np.pi / 2))
         g = self.geo
         tris = self.tris
         if self.allowed is not None:
             tris = tris[self.allowed[tris]]
         r_px = float(np.median(R)) * self._uv_density() * self.res
-        tab = BM.table(flow, BM.edge_hardness(hardness, r_px))
+        lev = BM.levels(flow, BM.edge_hardness(hardness, r_px))
+        VN = g.VN if g.VN is not None else None
         V = g.V[g.T[tris]]                          # (n, 3, 3)
         FN = g.normal[tris]
         FN = FN / np.maximum(np.linalg.norm(FN, axis=1, keepdims=True), 1e-12)
         cen = V.mean(1)
         trad = np.sqrt(((V - cen[:, None]) ** 2).sum(-1)).max(1)
-        lo, hi = C.min(0) - R.max(), C.max(0) + R.max()
+        lo, hi = C.min(0) - R.max() * 1.4143, C.max(0) + R.max() * 1.4143
         near = np.all((cen + trad[:, None] >= lo) & (cen - trad[:, None] <= hi), axis=1)
         tris, V, cen, trad, FN = tris[near], V[near], cen[near], trad[near], FN[near]
         if len(tris) == 0:
@@ -633,13 +669,11 @@ class MaskBuilder:
         uvp = g.uv_pixels(tris, self.res)
         for k in range(len(tris)):
             dc = np.sqrt(((C - cen[k]) ** 2).sum(1))
-            sel = dc < R + trad[k]
-            if cos_thr is not None:
-                facing = N @ FN[k]
-                sel &= (nl < 1e-9) | (facing >= cos_thr)
+            sel = dc < R * 1.4143 + trad[k]
             if not sel.any():
                 continue
-            c_k, r_k = C[sel], R[sel]
+            c_k, r_k, n_k, w_k = C[sel], R[sel], N[sel], weight[sel]
+            free = nl[sel] < 1e-9                       # stamps without a direction: balls that paint every side
             t = uvp[k]
             x0 = max(int(np.floor(t[:, 0].min())), 0)
             x1 = min(int(np.ceil(t[:, 0].max())), self.res - 1)
@@ -666,8 +700,19 @@ class MaskBuilder:
             w = np.clip(np.stack([w0, w1, w2], 1)[inside], 0, 1)
             w /= w.sum(1, keepdims=True)
             pos = w @ V[k]
-            dist = np.sqrt(((pos[:, None, :] - c_k[None]) ** 2).sum(-1))  # (texels, stamps)
-            lt = (tab.stamp(dist / r_k[None]) * weight).sum(1)
+            sn = np.broadcast_to(FN[k], pos.shape)
+            if VN is not None:
+                sn = w @ VN[g.T[tris[k]]]
+                ln = np.linalg.norm(sn, axis=1, keepdims=True)
+                sn = np.where(ln > 1e-6, sn / np.maximum(ln, 1e-12), FN[k])
+            rel = pos[:, None, :] - c_k[None]                                    # (texels, stamps, 3)
+            d2 = (rel ** 2).sum(-1)
+            high = np.einsum("tsk,sk->ts", rel, n_k)
+            q, fade = BM.disc(np.sqrt(np.maximum(d2 - high ** 2, 0)) / r_k[None], high / r_k[None], rule[0])
+            strength = fade * BM.facing(sn @ n_k.T, rule[1])
+            q = np.where(free[None], np.sqrt(d2) / r_k[None], q)
+            strength = np.where(free[None], 1.0, strength)
+            lt = (lev.stamp(strength, q) * w_k[None]).sum(1)
             if not (lt > 0).any():
                 continue
             f = BM.coverage(lt)
@@ -738,7 +783,10 @@ class MaskBuilder:
         # every 0.1 radius and weight them so the total stays the same.
         true_step = max(2 * radius * spacing, 1e-9)
         step = max(true_step, radius * 0.1)
-        weight = true_step / step
+        weight = step / true_step
+        rule = BM.stamp_rule(brush)
+        emitter = brush.get("stampsEmitter") or {}
+        thin = float(emitter.get("pressureSizeMinimum", 0.0)) if emitter.get("pressureSizeEnabled", True) else 1.0
         centers = []
         for s in action.get("strokes3D") or []:
             pts = _bezier_points(s.get("points") or [], step, bool(s.get("isClosed")))
@@ -748,12 +796,18 @@ class MaskBuilder:
                     if dm is not None:
                         p = (dm @ np.append(p, 1.0))[:3]
                         nrm = dm[:3, :3] @ nrm
-                    centers.append((p, 1.0, nrm))
-        cull = float(brush.get("cullingAngle", 0.5)) if brush.get("cullingEnabled", True) else None
+                    centers.append((p, thin + (1 - thin) * min(max(pr, 0.0), 1.0), nrm))
         cover = None
         if centers:
-            cover = self._stamp_cover(centers, radius, hardness, cull, flow, weight)
+            # Substance's spacing follows the width: a thin end has more stamps per length
+            each = weight / np.maximum([c[1] for c in centers], 0.02)
+            cover = self._stamp_cover(centers, radius, hardness, rule, flow, each)
         strokes_all = action.get("strokes") or []
+        if rule[0] == BM.ALIGN_UV and strokes_all:
+            c_flat = self._flat_stroke_cover(strokes_all, brush, hardness, flow, spacing, space)
+            if c_flat is not None:
+                cover = c_flat if cover is None else np.maximum(as_full(cover), as_full(c_flat))
+            return cover
         strokes_uv = [st for st in strokes_all if int(st.get("viewType", 1)) == 0]
         strokes2d = [st for st in strokes_all if int(st.get("viewType", 1)) != 0]
         if strokes_uv:
@@ -763,8 +817,8 @@ class MaskBuilder:
         if strokes2d:
             # Screen-space strokes: brush size is relative to the viewport.
             c2 = self._painter().cover(strokes2d, brush, hardness, self.allowed,
-                                    cull=brush_culls(brush), flow=flow, spacing=spacing,
-                                    space=space, density=self._uv_density())
+                                    cull=False, flow=flow, spacing=spacing,
+                                    space=space, density=self._uv_density(), rule=rule)
             if c2 is not None:
                 if cover is None:
                     cover = c2
@@ -782,6 +836,98 @@ class MaskBuilder:
                 self._screen = ScreenStrokePainter(self.geo, self.tris, self.res, self.warn,
                                                    lossless=self.lossless)
         return self._screen
+
+    def _flat_painter(self):
+        """The stroke engine on the texture itself: a flat square whose surface points are the UVs."""
+        if self.__dict__.get("_flat") is None:
+            self._flat = type(self._painter())(FlatTexture(), np.arange(2), self.res, self.warn)
+        return self._flat
+
+    def _flat_stroke_cover(self, strokes, brush, hardness, flow, spacing, space):
+        """Strokes with UV alignment: every stamp is a circle in the texture
+        around the UV point under the cursor (measured; see brushmodel.py), so
+        it goes across island borders and the surface plays no part."""
+        size = float(brush.get("brushSize", 0.01))
+        emitter = brush.get("stampsEmitter") or {}
+        press_on = bool(emitter.get("pressureSizeEnabled", True))
+        press_min = float(emitter.get("pressureSizeMinimum", 0.0))
+        g, dens = self.geo, BM.tri_density(self.geo)
+        off = np.zeros(2) if self.tile is None else np.asarray(self.tile, np.float64)
+
+        def density(t):
+            d = np.where(np.asarray(t) >= 0, dens[np.maximum(t, 0)], np.nan)
+            return np.where(np.isfinite(d), d, self._uv_density())
+        segs = []
+        for st in strokes:
+            xy = np.array([k["position"] for k in st.get("points") or []], np.float64)
+            if not len(xy):
+                continue
+            pr = _stroke_pressure(st)
+            scale = np.ones(len(xy))
+            if press_on and len(pr) == len(xy):
+                scale = press_min + (1 - press_min) * np.clip(pr, 0, 1)
+            view2d = int(st.get("viewType", 1)) == 0
+            fy, ortho = 1.0, True
+            if not view2d:
+                P, V = _mat(st["projectionMatrix"]), _mat(st["viewMatrix"])
+                fy, ortho = max(abs(P[1, 1]), 1e-9), abs(P[3, 3] - 1.0) < 1e-6
+
+            def lift(xy, dm):
+                """Cursor points -> (uv, triangle, valid, w, jump: no line in the texture from a point to the next)."""
+                if view2d:
+                    p, _, t, ok = self._uv_to_surface(xy)
+                    if dm is None:                  # drawn in the texture: every line there is meant
+                        return xy, t, ok, np.ones(len(xy)), np.zeros(len(xy) - 1, bool)
+                    ok, uv, t = self._mirrored_uv(p, t, ok, dm)
+                    w, far = np.ones(len(xy)), np.linalg.norm(np.diff(xy, axis=0), axis=1)
+                else:
+                    p, w, ok, t = self._painter().hits_of(P, V, xy * 2 - 1, self.allowed, dm)
+                    uv = _uv_at(g, t, p, ok)
+                    d = density(t)
+                    far = np.linalg.norm(np.diff(p, axis=0), axis=1) * np.maximum(d[1:], d[:-1])
+                ok = np.asarray(ok, bool)
+                with np.errstate(invalid="ignore"):
+                    jump = ok[1:] & ok[:-1] & (np.linalg.norm(np.diff(uv, axis=0), axis=1) > UV_JUMP * far + 1e-3)
+                return uv, t, ok, w, jump
+
+            for dm in _duplicate_matrices(st):
+                try:
+                    uv, t, ok, w, jump = lift(xy, dm)
+                    sc = scale
+                    if jump.any():
+                        # The stroke goes on elsewhere in the texture (another island): up to the seam on
+                        # one side and from it on the other, nothing in between.
+                        n = np.ones(len(xy), np.int64)
+                        n[:-1][jump] = UV_JUMP_STEPS
+                        at = np.concatenate([i + np.arange(k) / k for i, k in enumerate(n)])
+                        i = np.arange(len(xy))
+                        sc = np.interp(at, i, scale)
+                        uv, t, ok, w, jump = lift(np.c_[np.interp(at, i, xy[:, 0]), np.interp(at, i, xy[:, 1])], dm)
+                except np.linalg.LinAlgError:
+                    continue
+                d = density(t)
+                r = S2.stroke_radius(size, sc, w, fy, ortho, space, d) * d
+                q = np.where(ok[:, None], np.c_[uv - off, np.zeros(len(uv))], 0)
+                if jump.any():                      # an invalid point in between ends the run
+                    k = np.nonzero(jump)[0] + 1
+                    q, r, ok = np.insert(q, k, 0, axis=0), np.insert(r, k, 0), np.insert(ok, k, False)
+                segs.extend(S2.stroke_segments(q, r, ok, np.zeros(3), spacing))
+        if not segs:
+            return None
+        return self._flat_painter().cover_segments(segs, hardness, flow, spacing, None, cull=False)
+
+    def _mirrored_uv(self, p, t, ok, dm):
+        """Where symmetry's copies of surface points lie in the texture: (valid, uv, triangle)."""
+        ok = np.asarray(ok, bool)
+        q = (np.c_[np.where(ok[:, None], p, 0), np.ones(len(p))] @ dm.T)[:, :3]
+        known = self.__dict__.setdefault("_mirror_of", {}).setdefault(
+            np.asarray(dm).tobytes(), np.full(len(self.geo.T), -1, np.int64))
+        hit = np.unique(np.asarray(t)[ok])
+        new = hit[known[hit] < 0]
+        if len(new):
+            known[new] = self.geo.mirror_tris(new, np.asarray(dm), self.set_tris)
+        tri = np.where(ok, known[np.maximum(t, 0)], -1)
+        return ok, _uv_at(self.geo, tri, q, ok), tri
 
     def _uv_to_surface(self, uv):
         """Surface point, normal and triangle under UV points (NaN / -1 where
@@ -837,11 +983,11 @@ class MaskBuilder:
 
     def _uv_stroke_cover(self, strokes, brush, hardness, flow=1.0, spacing=0.15, space=1):
         """Strokes painted in the 2D UV view (viewType 0): positions are UV
-        coordinates. Substance stamps a sphere around the surface point under
-        each UV position, exactly like in the 3D view (measured: dabs are
-        round in 3D and stretched in UV where the UV is stretched), so the
-        points are lifted onto the surface and go through the 3D stamp
-        engine. Radius by size space (brushmodel.py); Viewport behaves like
+        coordinates. Substance stamps around the surface point under each UV
+        position, exactly like in the 3D view (measured: dabs are round in 3D
+        and stretched in UV where the UV is stretched, and they reach whatever
+        lies near in 3D, on other islands too), so the points are lifted onto
+        the surface and go through the 3D stamp engine. Radius by size space (brushmodel.py); Viewport behaves like
         Texture in the UV view."""
         size = float(brush.get("brushSize", 0.01))
         emitter = brush.get("stampsEmitter") or {}
@@ -866,7 +1012,7 @@ class MaskBuilder:
                 rad = size * UV_BRUSH_RADIUS_PER_SIZE * scale / np.maximum(d, 1e-9)
             # thin to a quarter of the radius (the stamp integral handles the rest)
             keep = np.arange(len(p))
-            if len(p) > 2:
+            if len(p) > 2 and (size < S2.BIG_BRUSH or len(p) > S2.MAX_POINTS_PER_STROKE):
                 pp = np.where(ok[:, None], p, 0)
                 trav = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(pp, axis=0), axis=1))]
                 bucket = np.floor(trav / max(0.25 * float(np.median(rad)), 1e-9)).astype(np.int64)
@@ -875,6 +1021,7 @@ class MaskBuilder:
                     keep = np.r_[keep, len(p) - 1]
             p, n, ok, rad, t = p[keep], n[keep], ok[keep], rad[keep], t[keep]
             isl = np.where(t >= 0, self.geo.uv_island[np.maximum(t, 0)], -1)
+            n = np.where(ok[:, None], BM.smooth_normals(self.geo, np.maximum(t, 0), np.where(ok[:, None], p, 0)), 0)
             mats = _duplicate_matrices(st) if UV_MIRROR else [None]
             for dm in mats:
                 pm, nm = p, n
@@ -883,16 +1030,16 @@ class MaskBuilder:
                     nm = n @ dm[:3, :3].T
                 # culling: a camera far out along each point's surface normal
                 cams = np.where(ok[:, None], pm + nm * 1e3, 0)
-                if UV_SAME_ISLAND and dm is None:
+                if dm is None:
                     # one run per island: the stroke breaks where the cursor
                     # moves onto another island
                     for i_ in np.unique(isl[ok]):
                         sel = ok & (isl == i_)
-                        groups.setdefault(int(i_), []).extend(
-                            S2.stroke_segments(np.where(sel[:, None], pm, 0), rad, sel, cams, spacing))
+                        groups.setdefault(int(i_) if UV_SAME_ISLAND else None, []).extend(
+                            S2.stroke_segments(np.where(sel[:, None], pm, 0), rad, sel, cams, spacing, nm))
                 else:
                     groups.setdefault(None, []).extend(
-                        S2.stroke_segments(np.where(ok[:, None], pm, 0), rad, ok, cams, spacing))
+                        S2.stroke_segments(np.where(ok[:, None], pm, 0), rad, ok, cams, spacing, nm))
         if not groups:
             return None
         total = None
@@ -902,7 +1049,7 @@ class MaskBuilder:
                 m = self.geo.uv_island == i_
                 allowed = m if allowed is None else (allowed & m)
             cov = self._painter().cover_segments(segs, hardness, flow, spacing, allowed,
-                                                 cull=brush_culls(brush))
+                                                 cull=False, rule=BM.stamp_rule(brush))
             if cov is None:
                 continue
             cov = as_full(cov)
@@ -938,10 +1085,10 @@ class MaskBuilder:
             items = (act.get("subStack") or {}).get("items")
             mode, op = self._blending(act)
             if mode == BLEND_PASSTHROUGH:
-                # Pass-through folders (the default) are evaluated on their own
-                # and laid over the mask below. Applying their effects straight
-                # onto the mask below scored slightly worse on another test project (body
-                # layers alone 99.80 vs 99.81), so this stays.
+                # A paint effect: its strokes are collected on their own (its
+                # erasers only take away its own paint) and laid over the mask
+                # below. (Until 0.8.0 their coverage counted twice here, so every
+                # soft stroke came out squared: 0.5 as 0.25.)
                 sub = self.eval_actions(items)
                 sub.blend_onto(buf, BLEND_NORMAL, op)
                 return
@@ -962,8 +1109,9 @@ class MaskBuilder:
             mode, op = self._blending(act)
             tmp = Buffer(self.res)
             v, a = img
-            tmp.v[:] = v
             tmp.a[:] = a
+            tmp.v[:] = v
+            tmp.v *= tmp.a
             tmp.blend_onto(buf, mode, op)
         elif cls == "DataActionPaint":
             cov = self._stroke_cover(act)
@@ -975,7 +1123,7 @@ class MaskBuilder:
             if cov is not None:
                 buf.erase(cov, float(act.get("opacity", 1.0)))
         elif cls == "DataActionFilterLevels":
-            buf.v[:] = P.apply_levels(buf.v, act.get("levels") or {})     # a mask's values are linear
+            buf.v[:] = P.apply_levels(buf.straight(), act.get("levels") or {}) * buf.a     # a mask's values are linear
         elif cls == "DataActionAnchor":
             pass        # only marks a place other layers refer to (see _reference)
         elif cls == "DataActionFilterColorSelection":
@@ -1085,6 +1233,23 @@ class MaskBuilder:
         lv = src.get("levels")
         return (P.apply_levels(img, lv) if lv else img), cover
 
+    def _blurred(self, buf, sigma):
+        """(value x coverage, coverage) of a buffer after a blur. Substance
+        carries the paint on past the edges of the UV islands before it blurs
+        (measured on a layer painted on small leaf tips: 1.5 % of its texels
+        were off, 0.1 % with it), so the empty space between them takes no part."""
+        if sigma <= 0:
+            return buf.v.copy(), buf.a.copy()
+        cov = (self.coverage() > 0.5).astype(np.float32)
+        share = P.gaussian_blur(cov, sigma)
+        w = 1.0 / np.maximum(share, 1e-3)
+        plain = share < 1e-3                     # far from every island: nothing to see there
+        out = []
+        for x in (buf.v, buf.a):
+            y = P.gaussian_blur(x * cov, sigma) * w
+            out.append(np.clip(np.where(plain, x, y), 0, 1).astype(np.float32))
+        return out
+
     def _apply_procedural(self, act, buf):
         """Filters (blur, bevel) and generators placed in a mask stack."""
         proc = act["procedural"]
@@ -1092,7 +1257,7 @@ class MaskBuilder:
         tw = P.tweaks(proc)
         mode, op = self._blending(act)
         if name == "blur":
-            v, a = P.blur(buf.v, buf.a, tw.get("intensity", 0.5), self.res)
+            v, a = self._blurred(buf, P.blur_sigma_px(tw.get("intensity", 0.5), self.res))
             buf.v += (v - buf.v) * op
             buf.a += (a - buf.a) * op
             return
@@ -1102,7 +1267,7 @@ class MaskBuilder:
             return
         point = P.point_filter(name, tw)
         if point is not None:
-            v = point(np.repeat(buf.v[..., None], 3, -1))[..., 0]
+            v = point(np.repeat(buf.straight()[..., None], 3, -1))[..., 0] * buf.a
             buf.v += (v - buf.v) * op
             return
         mask, label = P.generator(name, tw, self.baked_map)

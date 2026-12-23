@@ -58,6 +58,23 @@ def thin_step_ndc(size, cam, center, fy, space=1, density=1.0):
     return float(np.median(stroke_radius(size, 1.0, d, fy, False, space, density))) * fy / d
 
 
+def thinned(ndc, r_ndc, share, size, most=None):
+    """Which of a stroke's screen points are looked up on the surface: one
+    every `share` of the brush radius. A big brush keeps all of them (there are
+    few such strokes): it sets only a handful of stamps, and how many and
+    which way they lie follows from the whole path."""
+    if len(ndc) <= 2 or (size >= BIG_BRUSH and len(ndc) <= MAX_POINTS_PER_STROKE):
+        return np.arange(len(ndc))
+    step = max(max(r_ndc, 1e-5) * share, 1e-4)
+    travelled = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(ndc, axis=0), axis=1))]
+    keep = np.r_[0, np.nonzero(np.diff(np.floor(travelled / step).astype(np.int64)))[0] + 1]
+    if keep[-1] != len(ndc) - 1:
+        keep = np.r_[keep, len(ndc) - 1]
+    if most and len(keep) > most:
+        keep = keep[np.linspace(0, len(keep) - 1, most).astype(int)]
+    return keep
+
+
 def stroke_pressure(stroke):
     """Per-point pen pressure. Older files store one value per point; Substance
     9.1 stores a timeline of DataTimelineKey {x: time, value} instead."""
@@ -72,6 +89,7 @@ def stroke_pressure(stroke):
 
 
 MAX_POINTS_PER_STROKE = 400
+BIG_BRUSH = 0.06           # brush size from which every point of a stroke counts (see thinned)
 MIN_INTERNAL_RES = 256
 TARGET_RADIUS_PX = 6.0
 
@@ -239,6 +257,11 @@ class ScreenStrokePainter:
         w = (np.c_[p, one] @ pv_cam.T)[:, 3]
         return p, np.abs(w), valid, best_i
 
+    def hits_of(self, P, V, ndc, allowed=None, dm=None):
+        """Surface points under screen points: (points, depth, valid, triangles)."""
+        pv = P @ V
+        return self._hits(pv, np.linalg.inv(pv), P, ndc, allowed, dm)
+
     # -- surface maps -------------------------------------------------------------------
     def _surface(self, r_int):
         """Concatenated per-part texel maps at r_int: ys, xs, pos, nrm, tri."""
@@ -262,6 +285,14 @@ class ScreenStrokePainter:
              np.concatenate(nrm_l), np.concatenate(tri_l))
         self._maps[r_int] = m
         return m
+
+    def _smooth(self, r_int):
+        """The mesh's smooth normals for the entries of _surface."""
+        n = self._maps.get((r_int, "smooth"))
+        if n is None:
+            _, _, pos, _, tri = self._surface(r_int)
+            n = self._maps[(r_int, "smooth")] = BM.smooth_normals(self.geo, tri, pos.astype(np.float64)).astype(np.float32)
+        return n
 
     def _uv_layers(self):
         """Triangle sets that don't overlap in UV. One texel can belong to
@@ -334,9 +365,10 @@ class ScreenStrokePainter:
 
     # -- public -------------------------------------------------------------------------------
     def cover(self, strokes, brush, hardness, allowed=None, cull=True, flow=1.0, spacing=0.15,
-              space=1, density=1.0):
+              space=1, density=1.0, rule=None):
         """Coverage image (res x res, float32) of a list of DataStroke dicts,
-        with Substance's stamp model (brushmodel.py)."""
+        with Substance's stamp model (brushmodel.py). `rule`: brushmodel.stamp_rule
+        of the brush (None: stamps are balls, culled by the stroke's camera)."""
         size = float(brush.get("brushSize", 0.01))
         emitter = brush.get("stampsEmitter") or {}
         press_on = bool(emitter.get("pressureSizeEnabled", True))
@@ -365,15 +397,8 @@ class ScreenStrokePainter:
                 scale = press_min + (1 - press_min) * np.clip(pr, 0, 1)
             ndc = xy * 2 - 1
             # thin to a quarter (lossless) or half (fast) of the brush radius on screen
-            r_ndc = max(thin_step_ndc(size, cam, center, fy, space, density), 1e-5)
-            step = max(r_ndc * (0.25 if self.lossless else 0.5), 1e-4)
-            travelled = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(ndc, axis=0), axis=1))]
-            bucket = np.floor(travelled / step).astype(np.int64)
-            keep = np.r_[0, np.nonzero(np.diff(bucket))[0] + 1]
-            if keep[-1] != len(ndc) - 1:
-                keep = np.r_[keep, len(ndc) - 1]
-            if len(keep) > MAX_POINTS_PER_STROKE and not self.lossless:
-                keep = keep[np.linspace(0, len(keep) - 1, MAX_POINTS_PER_STROKE).astype(int)]
+            r_ndc = thin_step_ndc(size, cam, center, fy, space, density)
+            keep = thinned(ndc, r_ndc, 0.25 if self.lossless else 0.5, size, None if self.lossless else MAX_POINTS_PER_STROKE)
             ndc, scale = ndc[keep], scale[keep]
             mats = duplicate_matrices(s)
             for dm in mats:
@@ -381,17 +406,17 @@ class ScreenStrokePainter:
                 dens = local_density(self.geo, ti, density) if space == 2 else density
                 r = stroke_radius(size, scale, w, fy, ortho, space, dens)
                 c = cam if dm is None else (dm @ np.append(cam, 1.0))[:3]
-                segs.extend(stroke_segments(p, r, valid, c, spacing))
+                segs.extend(stroke_segments(p, r, valid, c, spacing, stamp_normals(self.geo, ti, p, c, rule)))
                 hit_tris.append(np.asarray(ti)[np.asarray(valid, bool)])
         if WRAP_CONNECTED and hit_tris:
             allowed = wrap_reach(self.geo, np.unique(np.concatenate(hit_tris)), segs, allowed)
-        return self.cover_segments(segs, hardness, flow, spacing, allowed, cull)
+        return self.cover_segments(segs, hardness, flow, spacing, allowed, cull, rule)
 
-    def cover_segments(self, segs, hardness, flow, spacing, allowed=None, cull=True):
+    def cover_segments(self, segs, hardness, flow, spacing, allowed=None, cull=True, rule=None):
         """Coverage of 3D stamp segments (from stroke_segments)."""
         if not segs:
             return None
-        A, B, RA, RB, C, WA, WB = (np.concatenate([s[k] for s in segs]) for k in range(7))
+        A, B, RA, RB, C, WA, WB, NS = (np.concatenate([s[k] for s in segs]) for k in range(8))
         rmed = float(np.median(np.r_[RA, RB]))
         # internal resolution: keep the brush about TARGET_RADIUS_PX texels wide
         r_int = self.res
@@ -400,10 +425,14 @@ class ScreenStrokePainter:
             r_int //= 2
         ys, xs, pos, nrm, tri = self._surface(r_int)
         logt = np.zeros(len(ys), np.float32)          # per surface entry (parts may share texels)
-        rmax = float(max(RA.max(), RB.max()))
+        rmax = float(max(RA.max(), RB.max())) * (1.0 if rule is None else 1.4143)    # a disc's rim at height R
         cell = 2.0 ** math.ceil(math.log2(max(rmax, 1e-6)))
         gr = self._grid(r_int, cell)
-        tab = BM.table(flow, BM.edge_hardness(hardness, rmed * self.uv_per_world * r_int))
+        hard = BM.edge_hardness(hardness, rmed * self.uv_per_world * r_int)
+        tab = BM.table(flow, hard)
+        lev = sn = None
+        if rule is not None:
+            lev, sn = BM.levels(flow, hard), self._smooth(r_int)
         # process segments in batches near each other to keep matrices small
         order = np.argsort((A[:, 0] / cell).astype(np.int64) * 1000003 + (A[:, 1] / cell).astype(np.int64))
         for s0 in range(0, len(order), 64):
@@ -420,6 +449,9 @@ class ScreenStrokePainter:
             chunk = max(1, 4_000_000 // max(len(sel), 1))
             for c0 in range(0, len(idx), chunk):
                 ii = idx[c0:c0 + chunk]
+                if rule is not None:
+                    logt[ii] += segments_rule(lev, pos[ii], sn[ii], a, b, ra, rb, wa, wb, NS[sel], spacing, rule).sum(1)
+                    continue
                 v = segments_logt(tab, pos[ii], a, b, ra, rb, wa, wb, spacing)
                 if cull:
                     vdir = pos[ii][:, None, :] - cc[None].astype(np.float32)
@@ -448,33 +480,64 @@ class ScreenStrokePainter:
         return RegionCover(y0, x0, np.clip(crop, 0, 1).astype(np.float32), self.res)
 
 
-def stroke_segments(p, r, valid, cam, spacing=None):
+def stamp_normals(geo, tri, p, cam, rule):
+    """Which way the stamps at hits `p` on triangles `tri` lie: the mesh's
+    smooth normal there, or towards the camera (Camera alignment). None when
+    the stamps are balls (rule None)."""
+    if rule is None:
+        return None
+    if rule[0] == BM.ALIGN_CAMERA:
+        d = np.asarray(cam, np.float64) - p
+        return d / np.maximum(np.linalg.norm(d, axis=1, keepdims=True), 1e-12)
+    tri = np.asarray(tri)
+    out = np.zeros((len(tri), 3))
+    ok = tri >= 0
+    if ok.any():
+        out[ok] = BM.smooth_normals(geo, tri[ok], np.asarray(p)[ok])
+    return out
+
+
+def stroke_segments(p, r, valid, cam, spacing=None, normal=None):
     """Split one stroke's surface hits into runs of consecutive valid hits and
-    return segment arrays (a, b, ra, rb, cam, wa, wb). wa / wb are the extra
+    return segment arrays (a, b, ra, rb, cam, wa, wb, n). wa / wb are the extra
     stamp weights at a / b: half a stamp at each end of a run, one whole
-    stamp for an isolated hit (a click).
+    stamp for an isolated hit (a click). n: the stamps' direction (the mean of
+    `normal` at both ends; zeros without it).
 
     With `spacing`, a run is cut where Substance's last stamp falls: stamps
     sit every spacing x diameter from the start and the release point itself
-    gets none (measured: strokes end floor(L / step) steps after the start)."""
+    gets none (measured: strokes end floor(L / step) steps after the start).
+    A run with fewer stamps than points comes back as those stamps, one by
+    one (each a segment of length 0); a dense one as segments, whose stamps
+    are integrated."""
     out = []
     v = np.asarray(valid, bool)
     if not v.any():
         return out
     cam = np.asarray(cam, np.float64)
     cams = cam if cam.ndim == 2 else np.repeat(cam[None], len(p), 0)   # one camera per point
+    nrm = np.zeros((len(p), 3)) if normal is None else np.asarray(normal, np.float64)
     idx = np.nonzero(v)[0]
     breaks = np.nonzero(np.diff(idx) != 1)[0] + 1
     for run in np.split(idx, breaks):
-        pa, ra_, ca = p[run], r[run], cams[run]
+        pa, ra_, ca, na = p[run], r[run], cams[run], nrm[run]
         if len(run) > 1 and spacing:
             seg = np.linalg.norm(np.diff(pa, axis=0), axis=1)
             cum = np.r_[0.0, np.cumsum(seg)]
             step = 2.0 * float(np.mean(ra_)) * float(spacing)
             if step > 0:
+                count = int(np.floor(cum[-1] / step + 1e-6)) + 1
+                if normal is not None and count <= max(1.5 * len(run), 8):
+                    at = np.arange(count) * step
+                    mix = lambda q: np.stack([np.interp(at, cum, q[:, j]) for j in range(3)], 1)      # noqa: E731
+                    ns, one = mix(na), np.ones(count)
+                    ns = ns / np.maximum(np.linalg.norm(ns, axis=1, keepdims=True), 1e-9)
+                    ps, rs = mix(pa), np.interp(at, cum, ra_)
+                    out.append((ps, ps, rs, rs, mix(ca), one, np.zeros(count), ns))
+                    continue
                 Lt = np.floor(cum[-1] / step + 1e-6) * step
                 if Lt <= 0:
-                    pa, ra_ = pa[:1], ra_[:1]
+                    pa, ra_, na = pa[:1], ra_[:1], na[:1]
                 else:
                     k = int(np.searchsorted(cum, Lt, "left"))          # cum[k-1] < Lt <= cum[k]
                     k = min(max(k, 1), len(cum) - 1)
@@ -483,16 +546,19 @@ def stroke_segments(p, r, valid, cam, spacing=None):
                     end_r = ra_[k - 1] + (ra_[k] - ra_[k - 1]) * f
                     pa = np.concatenate([pa[:k], end_p[None]])
                     ra_ = np.r_[ra_[:k], end_r]
+                    na = np.concatenate([na[:k], (na[k - 1] + (na[k] - na[k - 1]) * f)[None]])
                     ca = np.concatenate([ca[:k], ca[k - 1:k]])
         if len(pa) == 1:
-            out.append((pa[:1], pa[:1], ra_[:1], ra_[:1], ca[:1], np.ones(1), np.zeros(1)))
+            out.append((pa[:1], pa[:1], ra_[:1], ra_[:1], ca[:1], np.ones(1), np.zeros(1), na[:1]))
             continue
         n = len(pa) - 1
         wa = np.zeros(n)
         wb = np.zeros(n)
         wa[0] = 0.5
         wb[-1] = 0.5
-        out.append((pa[:-1], pa[1:], ra_[:-1], ra_[1:], ca[:-1], wa, wb))
+        nm = na[:-1] + na[1:]
+        nm = nm / np.maximum(np.linalg.norm(nm, axis=1, keepdims=True), 1e-9)
+        out.append((pa[:-1], pa[1:], ra_[:-1], ra_[1:], ca[:-1], wa, wb, nm))
     return out
 
 
@@ -509,28 +575,87 @@ def local_density(geo, tri_ids, fallback):
     return out
 
 
+def segments_rule(lev, q, qn, a, b, ra, rb, wa, wb, n, spacing, rule):
+    """-ln(transmittance) at surface points q (n, 3) with smooth normals qn from
+    segments a->b (s, 3) of stamps lying along the surface (brushmodel.stamp_rule);
+    n (s, 3): the stamps' direction. (n, s)"""
+    align, cos_cull = rule
+    q, a, b, n = (np.asarray(x, np.float32) for x in (q, a, b, n))
+    ra, rb, wa, wb = (np.asarray(x, np.float32) for x in (ra, rb, wa, wb))
+    out = np.zeros((len(q), len(a)), np.float32)
+    rel = q[:, None, :] - a[None]
+    far = np.linalg.norm(b - a, axis=1) + np.maximum(ra, rb) * 1.4143
+    hit = (rel * rel).sum(-1) < far * far
+    w = np.ones(out.shape, np.float32)
+    if cos_cull is not None:
+        w = BM.facing(qn @ n.T, cos_cull).astype(np.float32)
+        hit &= w > 0
+    k, s = np.nonzero(hit)
+    if not len(k):
+        return out
+    rel, w = rel[k, s], w[k, s]
+    ab = (b - a)[s]
+    h_a = np.einsum("ij,ij->i", rel, n[s])                       # height over the plane through a
+    h_ab = np.einsum("ij,ij->i", ab, n[s])
+    rel_p, ab_p = rel - h_a[:, None] * n[s], ab - h_ab[:, None] * n[s]      # along the plane
+    Lp = np.sqrt((ab_p * ab_p).sum(1))
+    L = np.sqrt((ab * ab).sum(1))
+    t = np.einsum("ij,ij->i", rel_p, ab_p) / np.maximum(Lp, 1e-12)
+    d2 = (rel_p * rel_p).sum(1)
+    p = np.sqrt(np.maximum(d2 - t * t, 0.0))
+    frac = np.clip(t / np.maximum(Lp, 1e-12), 0.0, 1.0)
+    r = np.maximum(ra[s] + (rb - ra)[s] * frac, 1e-12)
+
+    def look(height, radius, w):
+        """(radius a stamp of strength w has at that height, its strength there)"""
+        z = np.abs(height) / radius
+        if align == BM.ALIGN_WRAP:
+            return radius * np.maximum(1.0 - BM.WRAP_SQUEEZE * z * z, 1.0 - BM.WRAP_SQUEEZE), np.where(z < 1.0, w, 0.0)
+        return radius, w * np.maximum(1.0 - z, 0.0)
+    v = np.zeros(len(k), np.float32)
+    m = Lp > 1e-9
+    if m.any():
+        rs, ws = look(h_a - h_ab * frac, r, w)
+        rs, ws, t_, p_, l_ = rs[m], ws[m], t[m], p[m], Lp[m]
+        per = rs / (2.0 * max(float(spacing), 1e-3) * r[m]) * (L[m] / l_)      # stamps per looked-up radius
+        v[m] = (lev.G_at(ws, p_ / rs, t_ / rs) - lev.G_at(ws, p_ / rs, (t_ - l_) / rs)) * per
+    e = wa[s] > 0
+    if e.any():
+        rs, ws = look(h_a[e], np.maximum(ra[s[e]], 1e-12), w[e])
+        v[e] += wa[s[e]] * lev.stamp(ws, np.sqrt(d2[e]) / rs)
+    e = wb[s] > 0
+    if e.any():
+        db = rel_p[e] - ab_p[e]
+        rs, ws = look(h_a[e] - h_ab[e], np.maximum(rb[s[e]], 1e-12), w[e])
+        v[e] += wb[s[e]] * lev.stamp(ws, np.sqrt((db * db).sum(1)) / rs)
+    out[k, s] = v
+    return out
+
+
 def segments_logt(tab, q, a, b, ra, rb, wa, wb, spacing):
     """-ln(transmittance) at points q (n, D) from segments a->b (s, D):
     the integrated stamps along each segment plus the end stamps. (n, s)"""
-    q = np.asarray(q, np.float32)
-    a32 = np.asarray(a, np.float32)
-    ab = np.asarray(b, np.float32) - a32
+    q, a, b, ra, rb, wa, wb = (np.asarray(x, np.float32) for x in (q, a, b, ra, rb, wa, wb))
+    ab = b - a
     L = np.sqrt((ab * ab).sum(1))                              # (s,)
-    u = ab / np.maximum(L, 1e-12)[:, None]
-    rel = q[:, None, :] - a32[None]                            # (n, s, D)
-    t = np.einsum("nsk,sk->ns", rel, u)                        # along the segment
+    out = np.zeros((len(q), len(a)), np.float32)
+    rel = q[:, None, :] - a[None]                              # (n, s, D)
     d2 = np.einsum("nsk,nsk->ns", rel, rel)
-    p = np.sqrt(np.maximum(d2 - t * t, 0.0))                  # to the segment's line
-    ra32 = np.asarray(ra, np.float32)
-    rb32 = np.asarray(rb, np.float32)
-    frac = np.clip(t / np.maximum(L, 1e-12), 0.0, 1.0)
-    rr = ra32 + (rb32 - ra32) * frac
-    v = np.where(L > 0, BM.segment_logt(tab, p, t, L, rr, spacing), 0.0)
-    wa = np.asarray(wa, np.float32)
-    wb = np.asarray(wb, np.float32)
-    if wa.any():
-        v = v + wa * tab.stamp(np.sqrt(d2) / np.maximum(ra32, 1e-12))
-    if wb.any():
-        db = q[:, None, :] - np.asarray(b, np.float32)[None]
-        v = v + wb * tab.stamp(np.sqrt(np.einsum("nsk,nsk->ns", db, db)) / np.maximum(rb32, 1e-12))
-    return v
+    far = L + np.maximum(ra, rb)
+    k, s = np.nonzero(d2 <= far * far * 1.0001)                # the others get nothing
+    if not len(k):
+        return out
+    rel, d2, L, ra, rb, wa, wb = rel[k, s], d2[k, s], L[s], ra[s], rb[s], wa[s], wb[s]
+    t = np.einsum("ij,ij->i", rel, ab[s]) / np.maximum(L, 1e-12)      # along the segment
+    p = np.sqrt(np.maximum(d2 - t * t, 0.0))                          # to the segment's line
+    v = np.zeros(len(k), np.float32)
+    rr = ra + (rb - ra) * np.clip(t / np.maximum(L, 1e-12), 0.0, 1.0)
+    m = (L > 0) & (p < rr)
+    v[m] = BM.segment_logt(tab, p[m], t[m], L[m], rr[m], spacing)
+    m = (wa > 0) & (d2 < ra * ra)
+    v[m] += wa[m] * tab.stamp(np.sqrt(d2[m]) / np.maximum(ra[m], 1e-12))
+    m = wb > 0
+    db = rel[m] - ab[s[m]]
+    v[m] += wb[m] * tab.stamp(np.sqrt((db * db).sum(1)) / np.maximum(rb[m], 1e-12))
+    out[k, s] = v
+    return out

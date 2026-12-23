@@ -258,10 +258,12 @@ COV_VS = """
 in vec2 in_uv;
 in vec3 in_pos;
 in vec3 in_n;
+in vec3 in_sn;
 out vec3 v_pos;
 flat out vec3 v_n;
+out vec3 v_sn;
 void main() {
-    v_pos = in_pos; v_n = in_n;
+    v_pos = in_pos; v_n = in_n; v_sn = in_sn;
     gl_Position = vec4(in_uv * 2.0 - 1.0, 0.0, 1.0);
 }
 """
@@ -269,7 +271,13 @@ COV_FS = """
 #version 430
 in vec3 v_pos;
 flat in vec3 v_n;
+in vec3 v_sn;
 layout(std140, binding = 0) uniform Segs { vec4 A[%(N)d]; vec4 B[%(N)d]; vec4 C[%(N)d]; vec4 W[%(N)d]; };
+uniform int align_;       // 0: balls; else brushmodel.stamp_rule's alignment
+uniform float cos_cull;   // < -2: no culling
+uniform sampler2DArray gtabs;   // the same as gtab / stab for stamps of part strength
+uniform sampler2DArray stabs;
+uniform float strengths[%(L)d];
 uniform int nseg;
 uniform int cull;
 uniform float inv2sp;
@@ -286,9 +294,60 @@ float S(float q) {
     float sz = float(textureSize(stab, 0).x);
     return texture(stab, vec2((q * (sz - 1.0) + 0.5) / sz, 0.5)).r;
 }
+void level(float w, out int k, out float m) {
+    k = 0;
+    while (k < %(L)d - 2 && w >= strengths[k + 1]) k++;
+    m = clamp((w - strengths[k]) / (strengths[k + 1] - strengths[k]), 0.0, 1.0);
+}
+float GW(float w, float p, float x) {
+    vec2 sz = vec2(textureSize(gtabs, 0).xy);
+    vec2 uv = (vec2((clamp(x, -1.0, 1.0) + 1.0) * 0.5, clamp(p, 0.0, 1.0)) * (sz - 1.0) + 0.5) / sz;
+    int k; float m; level(w, k, m);
+    return mix(texture(gtabs, vec3(uv, float(k))).r, texture(gtabs, vec3(uv, float(k + 1))).r, m);
+}
+float SW(float w, float q) {
+    if (q >= 1.0 || w <= 0.0) return 0.0;
+    float sz = float(textureSize(stabs, 0).x);
+    vec2 uv = vec2((q * (sz - 1.0) + 0.5) / sz, 0.5);
+    int k; float m; level(w, k, m);
+    return mix(texture(stabs, vec3(uv, float(k))).r, texture(stabs, vec3(uv, float(k + 1))).r, m);
+}
+// radius and strength a stamp of radius r has at a height over its plane
+vec2 look(float height, float r, float w) {
+    float z = abs(height) / r;
+    if (align_ == 3) return vec2(r * max(1.0 - 0.9 * z * z, 0.1), z < 1.0 ? w : 0.0);
+    return vec2(r, w * max(1.0 - z, 0.0));
+}
+float along(int i, vec3 sn) {
+    vec3 n = W[i].yzw;
+    float w = 1.0;
+    if (cos_cull > -2.0) {
+        float x = clamp((dot(sn, n) - cos_cull) * 2.0 + 0.5, 0.0, 1.0);
+        w = x * x * (3.0 - 2.0 * x);
+        if (w <= 0.0) return 0.0;
+    }
+    vec3 ab = B[i].xyz - A[i].xyz, rel = v_pos - A[i].xyz;
+    float ha = dot(rel, n), hab = dot(ab, n);
+    vec3 rp = rel - ha * n, ap = ab - hab * n;
+    float Lp = length(ap), d2 = dot(rp, rp), v = 0.0;
+    if (Lp > 1e-9) {
+        float t = dot(rp, ap) / Lp;
+        float p = sqrt(max(d2 - t * t, 0.0));
+        float fr = clamp(t / Lp, 0.0, 1.0);
+        float r = max(mix(A[i].w, B[i].w, fr), 1e-12);
+        vec2 k = look(ha - hab * fr, r, w);
+        if (k.y > 0.0 && p < k.x)
+            v = (GW(k.y, p / k.x, t / k.x) - GW(k.y, p / k.x, (t - Lp) / k.x)) * inv2sp * k.x / r * (length(ab) / Lp);
+    }
+    if (C[i].w > 0.0) { vec2 k = look(ha, max(A[i].w, 1e-12), w); v += C[i].w * SW(k.y, sqrt(d2) / k.x); }
+    if (W[i].x > 0.0) { vec2 k = look(ha - hab, max(B[i].w, 1e-12), w); v += W[i].x * SW(k.y, length(rp - ap) / k.x); }
+    return v;
+}
 void main() {
     float total = 0.0;
+    vec3 sn = length(v_sn) > 1e-6 ? normalize(v_sn) : v_n;
     for (int i = 0; i < nseg; i++) {
+        if (align_ != 0) { total += along(i, sn); continue; }
         if (cull == 1 && -dot(v_n, v_pos - C[i].xyz) <= 0.0) continue;
         vec3 a = A[i].xyz; vec3 b = B[i].xyz; vec3 ab = b - a;
         float L = length(ab);
@@ -355,11 +414,13 @@ class GPUStrokePainter:
         pos = geo.V[T].astype("f4")                       # (n,3,3)
         fn = geo.normal[self.tris]
         fn = (fn / np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-12)).astype("f4")
-        data = np.concatenate([uv, pos, np.repeat(fn[:, None, :], 3, 1)], -1).reshape(-1, 8)
-        self.cov_prog = ctx.program(vertex_shader=COV_VS, fragment_shader=COV_FS % {"N": SEG_BATCH})
+        flat = np.repeat(fn[:, None, :], 3, 1)
+        sn = flat if geo.VN is None else geo.VN[T].astype("f4")
+        data = np.concatenate([uv, pos, flat, sn], -1).reshape(-1, 11)
+        self.cov_prog = ctx.program(vertex_shader=COV_VS, fragment_shader=COV_FS % {"N": SEG_BATCH, "L": len(BM.STRENGTHS)})
         self.cov_vbo = ctx.buffer(data.tobytes())
         self.cov_ibo = ctx.buffer(reserve=len(self.tris) * 3 * 4, dynamic=True)
-        self.cov_vao = ctx.vertex_array(self.cov_prog, [(self.cov_vbo, "2f 3f 3f", "in_uv", "in_pos", "in_n")],
+        self.cov_vao = ctx.vertex_array(self.cov_prog, [(self.cov_vbo, "2f 3f 3f 3f", "in_uv", "in_pos", "in_n", "in_sn")],
                                         index_buffer=self.cov_ibo, index_element_size=4)
         self.seg_ubo = ctx.buffer(reserve=SEG_BATCH * 4 * 16, dynamic=True)
         self.cov_tex = ctx.texture((res, res), 1, dtype="f4")      # total -ln(T)
@@ -370,6 +431,8 @@ class GPUStrokePainter:
         quad = ctx.buffer(np.array([-1, -1, 1, -1, -1, 1, 1, 1], "f4").tobytes())
         self.add_vao = ctx.vertex_array(self.add_prog, [(quad, "2f", "in_xy")])
         self._tabs = {}
+        self._level_tabs = {}
+        self.cov_prog["strengths"].value = [float(x) for x in BM.STRENGTHS]
         # per-triangle bounding spheres for batch culling
         self.cen = pos.mean(1).astype(np.float64)
         self.trad = np.sqrt(((pos - self.cen[:, None, :].astype("f4")) ** 2).sum(-1)).max(1).astype(np.float64)
@@ -424,10 +487,13 @@ class GPUStrokePainter:
         tri = np.where(valid, np.round(s[:, 3]).astype(np.int64) - 1, -1)
         return p, np.abs(w), valid, tri
 
+    def hits_of(self, P, V, ndc, allowed=None, dm=None):
+        """Surface points under screen points: (points, depth, valid, triangles)."""
+        return self._hits(P @ V, ndc, allowed, dm)
+
     # -- public ---------------------------------------------------------------------------------
     def cover(self, strokes, brush, hardness, allowed=None, cull=True, flow=1.0, spacing=0.15,
-              space=1, density=1.0):
-        from .masks import RegionCover
+              space=1, density=1.0, rule=None):
         size = float(brush.get("brushSize", 0.01))
         emitter = brush.get("stampsEmitter") or {}
         press_on = bool(emitter.get("pressureSizeEnabled", True))
@@ -454,13 +520,8 @@ class GPUStrokePainter:
             if press_on and len(pr) == len(xy):
                 scale = press_min + (1 - press_min) * np.clip(pr, 0, 1)
             ndc = xy * 2 - 1
-            r_ndc = max(S2.thin_step_ndc(size, cam, center, fy, space, density), 1e-5)
-            step = max(r_ndc * 0.25, 1e-4)   # denser than the CPU fast path
-            travelled = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(ndc, axis=0), axis=1))]
-            bucket = np.floor(travelled / step).astype(np.int64)
-            keep = np.r_[0, np.nonzero(np.diff(bucket))[0] + 1]
-            if keep[-1] != len(ndc) - 1:
-                keep = np.r_[keep, len(ndc) - 1]
+            # denser than the CPU's fast path: a hit is only a lookup here
+            keep = S2.thinned(ndc, S2.thin_step_ndc(size, cam, center, fy, space, density), 0.25, size)
             ndc, scale = ndc[keep], scale[keep]
             mats = S2.duplicate_matrices(s)
             for dm in mats:
@@ -468,21 +529,40 @@ class GPUStrokePainter:
                 dens = S2.local_density(self.geo, ti, density) if space == 2 else density
                 r = S2.stroke_radius(size, scale, w, fy, ortho, space, dens)
                 c = cam if dm is None else (dm @ np.append(cam, 1.0))[:3]
-                segs.extend(S2.stroke_segments(p, r, valid, c, spacing))
+                segs.extend(S2.stroke_segments(p, r, valid, c, spacing, S2.stamp_normals(self.geo, ti, p, c, rule)))
                 hit_tris.append(np.asarray(ti)[np.asarray(valid, bool)])
         if S2.WRAP_CONNECTED and hit_tris:
             allowed = S2.wrap_reach(self.geo, np.unique(np.concatenate(hit_tris)), segs, allowed)
-        return self.cover_segments(segs, hardness, flow, spacing, allowed, cull)
+        return self.cover_segments(segs, hardness, flow, spacing, allowed, cull, rule)
 
-    def cover_segments(self, segs, hardness, flow, spacing, allowed=None, cull=True):
+    def cover_segments(self, segs, hardness, flow, spacing, allowed=None, cull=True, rule=None):
         """Coverage of 3D stamp segments (from strokes2d.stroke_segments)."""
         from .masks import RegionCover
         if not segs:
             return None
-        A, B, RA, RB, C, WA, WB = (np.concatenate([x[k] for x in segs]) for k in range(7))
+        A, B, RA, RB, C, WA, WB, NS = (np.concatenate([x[k] for x in segs]) for k in range(8))
         rmed = float(np.median(np.r_[RA, RB]))
         tab = BM.table(flow, BM.edge_hardness(hardness, rmed * self.uv_density * self.res))
-        return self._coverage(A, B, RA, RB, C, WA, WB, tab, spacing, allowed, cull, RegionCover)
+        return self._coverage(A, B, RA, RB, C, WA, WB, NS, tab, spacing, allowed, cull, rule, RegionCover)
+
+    def _level_textures(self, flow, h):
+        """BM.levels as two texture arrays, one layer per strength."""
+        lev = BM.levels(flow, h)
+        t = self._level_tabs.get((lev.flow, lev.h))
+        if t is None:
+            n, a, b = lev.G.shape
+            gt = self.ctx.texture_array((b, a, n), 1, np.ascontiguousarray(lev.G, np.float32).tobytes(), dtype="f4")
+            st = self.ctx.texture_array((lev.g.shape[1], 1, n), 1, np.ascontiguousarray(lev.g, np.float32).tobytes(), dtype="f4")
+            for x in (gt, st):
+                x.filter = (self.mgl.LINEAR, self.mgl.LINEAR)
+                x.repeat_x = x.repeat_y = False
+            if len(self._level_tabs) > 16:
+                for old in self._level_tabs.values():
+                    old[0].release()
+                    old[1].release()
+                self._level_tabs.clear()
+            t = self._level_tabs[(lev.flow, lev.h)] = (gt, st)
+        return t
 
     def _table_textures(self, tab):
         key = (tab.flow, tab.h)
@@ -501,7 +581,7 @@ class GPUStrokePainter:
             t = self._tabs[key] = (gt, st)
         return t
 
-    def _coverage(self, A, B, RA, RB, C, WA, WB, tab, spacing, allowed, cull, RegionCover):
+    def _coverage(self, A, B, RA, RB, C, WA, WB, NS, tab, spacing, allowed, cull, rule, RegionCover):
         ctx, mgl = self.ctx, self.mgl
         self.cov_fbo.scissor = None
         self.tmp_fbo.scissor = None
@@ -516,6 +596,16 @@ class GPUStrokePainter:
         self.cov_prog["stab"].value = 2
         self.cov_prog["inv2sp"].value = 1.0 / (2.0 * max(float(spacing), 1e-3))
         self.cov_prog["cull"].value = 1 if cull else 0
+        self.cov_prog["align_"].value = 0 if rule is None else int(rule[0])
+        self.cov_prog["cos_cull"].value = -9.0 if rule is None or rule[1] is None else float(rule[1])
+        # balls and texture circles don't look at the levels, but the shader wants some bound
+        glev, slev = (next(iter(self._level_tabs.values())) if rule is None and self._level_tabs
+                      else self._level_textures(tab.flow, tab.h))
+        self.cov_prog["gtabs"].value = 3
+        self.cov_prog["stabs"].value = 4
+        glev.use(3)
+        slev.use(4)
+        reach = 1.0 if rule is None else 1.4143      # a disc's rim at height R is that far from its centre
         self.seg_ubo.bind_to_uniform_block(0)
         tri_ok = None if allowed is None else allowed[self._tri_ids]
         rmax = float(max(RA.max(), RB.max()))
@@ -528,7 +618,7 @@ class GPUStrokePainter:
         for s0 in range(0, len(order), SEG_BATCH):
             sel = order[s0:s0 + SEG_BATCH]
             a, b, ra, rb, cc = A[sel], B[sel], RA[sel], RB[sel], C[sel]
-            r = max(ra.max(), rb.max())
+            r = max(ra.max(), rb.max()) * reach
             bmin = np.minimum(a, b).min(0) - r
             bmax = np.maximum(a, b).max(0) + r
             near = np.all((self.cen + self.trad[:, None] >= bmin) & (self.cen - self.trad[:, None] <= bmax), axis=1)
@@ -544,7 +634,7 @@ class GPUStrokePainter:
             block[0, :n, :3], block[0, :n, 3] = a, ra
             block[1, :n, :3], block[1, :n, 3] = b, rb
             block[2, :n, :3], block[2, :n, 3] = cc, WA[sel]
-            block[3, :n, 0] = WB[sel]
+            block[3, :n, 0], block[3, :n, 1:] = WB[sel], NS[sel]
             self.seg_ubo.write(block.tobytes())
             self.cov_prog["nseg"].value = n
             uvk = self.uvpx[k].reshape(-1, 2)

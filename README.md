@@ -75,7 +75,7 @@ old export or conversion keeps the old version's result.
 - `report.txt` gives a match score per texture set and lists anything that
   could not be reproduced exactly.
 - `log.txt` is the whole run, line by line with times, written as it goes.
-  If a conversion is slow or fails, attach it to your GitHub issue.
+  If a conversion is slow or fails, press "Report a problem..." in the converter.
 
 **Stopping early.** Every texture set is saved when it is finished. If you
 close the converter before the end, the folder can still be imported with the
@@ -235,12 +235,32 @@ Not tested: AMD and Intel graphics, other distributions, Flatpak and Snap
 Steam, and Proton. If you try one of those, please open an issue and say how
 it went.
 
+### Reporting a problem
+
+There is a "Report a problem..." button in the converter and one in PawPaint (Plugins > Substance Importer). PawPaint
+doesn't let plugins send anything, so the one in PawPaint opens the converter's window. If the converter is closed, start it
+within an hour and it asks then.
+
+A report holds your description, `log.txt`, `report.txt`, a list of the kinds of layers, masks, filters and settings your
+project uses, PawPaint's log lines about the import and its errors, and a screenshot if you add one (Windows: Win+Shift+S,
+then Paste). You can read all of it in the window first, and nothing is
+sent until you press Send.
+
+- **Never sent:** your `.spp`, your textures, your model.
+- **Taken out:** your user name and the folders on your computer. A tick box also hides the names of the project,
+  materials, layers and pictures. What you type yourself and what a screenshot shows is sent as it is.
+- **Where it goes:** through a small service on Cloudflare into a private GitHub repository only the maker of this tool can read.
+  To limit spam, the service keeps an unreadable, daily changing code made from your internet address for two days, not the address.
+- **An answer:** leave your Discord or GitHub name if you want one. To have a report deleted, open an issue with its number.
+
+If the inbox can't be reached, the converter saves the report as a file and opens GitHub's page for a new issue, which is public.
+
 ## What converts
 
 | Substance | PawPaint | Notes |
 |---|---|---|
 | Texture sets | Materials | Matched by name, or by hand. Projects saved by Substance 9.1 up to the current 12.2 ('2026') are read, older ones too |
-| Folders, nesting, visibility, opacity, blend modes | Same | Unsupported blend modes fall back to Normal, with a note |
+| Folders, nesting, visibility, opacity, blend modes | Same | Unsupported blend modes fall back to Normal, with a note. A see-through layer may get a higher opacity than in Substance, because PawPaint mixes colours differently and needs it for the same look |
 | Fill layers with colour / value channels | Fill layers with the same values | Base colour and emission converted from linear to sRGB |
 | Image fills (bitmaps) | Fill layers with that image | UV tiling, offset and rotation applied; transparency is respected. Planar, warp (undeformed), tri-planar, spherical and cylindrical projections are rebuilt, in layers and in masks, with their culling, cropping and symmetry |
 | Gradient fills (Substance's starter linear gradient) | Mask or fill image | Position, contrast, tiling, rotation and invert, measured against Substance |
