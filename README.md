@@ -249,7 +249,8 @@ sent until you press Send.
 - **Never sent:** your `.spp`, your textures, your model.
 - **Taken out:** your user name and the folders on your computer. A tick box also hides the names of the project,
   materials, layers and pictures. What you type yourself and what a screenshot shows is sent as it is.
-- **Where it goes:** through a small service on Cloudflare into a private GitHub repository only the maker of this tool can read.
+- **Where it goes:** through a small service on Cloudflare into a private GitHub repository, with a copy in a private
+  Discord channel. Only the maker of this tool can read them.
   To limit spam, the service keeps an unreadable, daily changing code made from your internet address for two days, not the address.
 - **An answer:** leave your Discord or GitHub name if you want one. To have a report deleted, open an issue with its number.
 
